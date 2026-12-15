@@ -130,7 +130,7 @@ plr:
   reset_unlocked_on_resume: false  # preserve unlocked tiers on v4.6 hot-resume
 
 sil:                            # v4.13 Self-Imitation Learning success replay (Oh et al. 2018)
-  enabled: true
+  enabled: false               # @17.55M ablation: entropy 1.62->1.88 tracked SIL buffer refill even with lambda_ext=0.95
   top_k: 8                      # best delivering episodes kept per scene
   updates_per_iter: 2
   batch_chunks: 32              # scene-balanced chunks per SIL update
