@@ -98,7 +98,7 @@ ppo:
   gamma_int: 0.99
   dt_ref: 0.65
   gae_lambda: 0.95
-  gae_lambda_ext: 0.98          # v4.13: ~40-step extrinsic credit horizon (was ~18)
+  gae_lambda_ext: 0.95          # v4.13 @15.7M: reverted from 0.98 (entropy 1.42->1.79 and deliv_50 0.96->0.75 over 2M steps)
   clip_eps: 0.2
   ent_coef_start: 0.012
   ent_coef_end: 0.003
