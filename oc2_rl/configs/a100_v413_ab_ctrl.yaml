@@ -1,0 +1,110 @@
+# v4.13 A/B experiment - CONTROL arm (teammate-intent token + lambda_ext=0.98, SIL OFF).
+# Warm-started from v4.12 upd 2000 (12.3M steps); focused on the 9 hard 0-score scenes + 6 solved anti-forgetting scenes.
+exp_name: v413ab_ctrl
+device: cuda:1
+infer_device: cuda:1
+seed: 4213
+runs_root: runs
+total_steps: 2000000
+save_every_updates: 20
+resume_ckpt: init/v412_u2000.pt
+resume_keep_step: false
+
+model:
+  d_model: 192
+  n_heads: 6
+  actor_layers: 4
+  critic_d_model: 160
+  critic_layers: 2
+  hidden_dim: 256
+  logit_softcap: 15.0
+
+env:
+  game_dir: /home/coder/oc2_linux_exp
+  num_envs: 12
+  base_port: 13000
+  port_max: 13900
+  max_skill_dt: 1.8
+  skill_timescale: 2.0
+  async_mode: true
+  use_subproc: true
+  num_proc_shards: 3
+  max_batch_wait_ms: 5.0
+  max_steps: 2500
+  d4_augment: true
+  max_rss_mb: 1300.0     # shares the 128 GiB container with the live 72-env v4.12 run
+  episodes_per_scene: 1
+  pin_cores: false
+  fake_nprocs: 2
+  stagger_episodes: true
+  scenes:
+    - s_balloon_2_3
+    - s_dynamic_stage_03
+    - s_city_h1
+    - s_city_h5
+    - s_sushi_4_5
+    - s_balloon_5_2
+    - s_balloon_2_2
+    - s_city_h8
+    - s_sushi_5_1
+    - MovingPlatform4
+    - s_wizard_school_3_4
+    - s_balloon_6_4
+    - s_space_6_2
+    - MovingPlatform2
+    - MovingPlatform3
+
+ppo:
+  rollout_steps: 96
+  batch_trajs: 32
+  max_policy_lag: 6
+  chunk_len: 16
+  batch_chunks: 96
+  ppo_epochs: 4
+  lr_actor: 0.00015
+  lr_critic: 0.00024
+  weight_decay: 0.0001
+  gamma: 0.995
+  gamma_int: 0.99
+  dt_ref: 0.65
+  gae_lambda: 0.95
+  gae_lambda_ext: 0.98
+  clip_eps: 0.2
+  ent_coef_start: 0.012
+  ent_coef_end: 0.003
+  max_grad_norm: 0.5
+  target_kl: 0.025
+  use_amp: true
+
+curiosity:
+  feat_dim: 128
+  rnd_lr: 0.0003
+  min_rms: 0.25
+  int_coef_start: 0.25
+  int_coef_end: 0.04
+  rnd_update_proportion: 0.25
+  ep_capacity: 128
+  ep_k: 5
+
+plr:
+  enabled: true
+  ema_alpha: 0.15
+  start_unlocked_tiers: 2
+  unlock_min_deliv: 1.0
+  unlock_frac: 0.8
+  unsolved_floor: 0.3
+  frontier_mix: 0.75          # ~75% of compute on the 9 hard scenes (tier 1), ~25% anti-forgetting (tier 0)
+  step_normalize: true
+  reset_unlocked_on_resume: false
+  custom_tiers:
+    - [s_balloon_2_3, s_dynamic_stage_03, s_city_h1, s_city_h5, s_sushi_4_5, s_balloon_5_2]
+    - [s_balloon_2_2, s_city_h8, s_sushi_5_1, MovingPlatform4, s_wizard_school_3_4, s_balloon_6_4, s_space_6_2, MovingPlatform2, MovingPlatform3]
+
+sil:
+  enabled: false
+  top_k: 8
+  updates_per_iter: 2
+  batch_chunks: 32
+  coef: 0.5
+  value_coef: 0.1
+  adv_clip: 3.0

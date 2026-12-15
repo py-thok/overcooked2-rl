@@ -48,6 +48,7 @@ from oc2_rl.real_native.native_obs import (
     OP_WORK,
     NativeObsBuilderV4,
     NativeObsV4,
+    apply_intent_features,
     decode_skill_action,
 )
 
@@ -945,6 +946,15 @@ class OC2NativeRealEnv:
             self._commit_stall_dt = [0.0, 0.0]
             self._commit_was_working = [False, False]
             self._commit_anchor = [None, None]
+
+        # v4.13 teammate-intent token features: expose both chefs' latest decoded skill targets/status.
+        apply_intent_features(
+            obs_pair,
+            ((op0, tid0, dx0, dz0), (op1, tid1, dx1, dz1)),
+            skill_statuses,
+            tuple(int(pls_now[ci].get("id") or 0) if ci < len(pls_now) else 0 for ci in range(2)),
+            self._sym_id,
+        )
 
         self._last_obs = obs_pair
         min_y_now = min((float(p["pos"][1]) for p in pls_now if p.get("pos") and len(p["pos"]) >= 3), default=0.0)

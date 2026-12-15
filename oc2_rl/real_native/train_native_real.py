@@ -29,6 +29,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from oc2_rl.algo.curiosity import EpisodicNoveltyTracker, RNDModule
+from oc2_rl.algo.sil import SILReplay
 from oc2_rl.real_native.native_env import (
     ALL_44_REAL_SCENES,
     MVP_4_SCENES,
@@ -286,6 +287,36 @@ def make_plr_from_cfg(plr_cfg: Dict[str, Any], tiers: List[List[str]], seed: int
     )
 
 
+def adapt_state_dict_for_warm_start(sd: Dict[str, torch.Tensor], agent: nn.Module, tag: str = "") -> Dict[str, torch.Tensor]:
+    """Function-preserving checkpoint surgery for input-width growth (v4.13 D_ENT 64 -> 72).
+
+    Any parameter whose shape differs from the live model ONLY by a larger trailing (input) dimension is
+    zero-padded on the new input columns, so the warm-started network computes exactly the same outputs as
+    the source checkpoint until gradients start using the new features. Every other mismatch raises.
+    """
+    tgt = agent.state_dict()
+    out: Dict[str, torch.Tensor] = {}
+    padded: List[str] = []
+    for k, v in sd.items():
+        if k not in tgt:
+            out[k] = v
+            continue
+        tv = tgt[k]
+        if tuple(v.shape) == tuple(tv.shape):
+            out[k] = v
+            continue
+        if v.dim() == tv.dim() and v.dim() >= 2 and tuple(v.shape[:-1]) == tuple(tv.shape[:-1]) and v.shape[-1] < tv.shape[-1]:
+            nv = torch.zeros(tv.shape, dtype=v.dtype, device=v.device)
+            nv[..., : v.shape[-1]] = v
+            out[k] = nv
+            padded.append(f"{k}:{tuple(v.shape)}->{tuple(tv.shape)}")
+            continue
+        raise RuntimeError(f"[{tag}] incompatible checkpoint tensor {k}: {tuple(v.shape)} vs model {tuple(tv.shape)}")
+    if padded:
+        print(f"[{tag}] Warm-start zero-padded new input columns: {padded}", flush=True)
+    return out
+
+
 def resume_training_state(
     cfg: Dict[str, Any],
     plr_cfg: Dict[str, Any],
@@ -301,7 +332,7 @@ def resume_training_state(
     if not (resume_ckpt and os.path.exists(resume_ckpt)):
         return start_upd, global_steps
     ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
-    agent.load_state_dict(ck["model"])
+    agent.load_state_dict(adapt_state_dict_for_warm_start(ck["model"], agent, tag=tag))
     if "rnd" in ck and ck["rnd"] is not None:
         # strict=False: pre-v4.4 checkpoints lack the NGU modulator error stats (initialized on first update).
         missing, unexpected = rnd.load_state_dict(ck["rnd"], strict=False)
@@ -339,6 +370,119 @@ class NativeV4RolloutBuffer:
         self.terminated = np.zeros((T, E), dtype=bool)
         self.truncated = np.zeros((T, E), dtype=bool)
         self.dt_used = np.full((T, E), 0.65, dtype=np.float32)
+
+
+def sil_ingest_slot(sil: "SILReplay", views: Dict[str, np.ndarray], item: Dict[str, Any]) -> None:
+    """Copy one async chunk (fresh OR stale) out of SHM into the SIL episode stitcher BEFORE its slot is released."""
+    sl = int(item["slot_id"])
+    sil.ingest_chunk(
+        gid=int(item["env_id"]),
+        chunk={
+            "ego_grid": views["ego_grid"][sl],
+            "entities": views["entities"][sl],
+            "entity_mask": views["entity_mask"][sl],
+            "globals_vec": views["globals_vec"][sl],
+            "action_mask": views["action_mask"][sl],
+            "h_in": views["h_in"][sl],
+            "actions": views["actions"][sl],
+        },
+        r_ext=views["r_ext"][sl],
+        dt_used=views["dt_used"][sl],
+        terminated=views["terminated"][sl],
+        truncated=views["truncated"][sl],
+        ep_records=item.get("ep_records") or [],
+        last_entities=views["last_entities"][sl],
+        last_globals=views["last_globals_vec"][sl],
+    )
+
+
+def run_sil_updates(
+    sil: "SILReplay",
+    agent: "NativeRealMAPPOAgent",
+    opt: torch.optim.Optimizer,
+    scaler: Any,
+    s_cfg: Dict[str, Any],
+    chunk_len: int,
+    device: torch.device,
+    use_amp: bool,
+    amp_dtype: Any,
+    max_grad_norm: float,
+) -> Dict[str, float]:
+    """Self-Imitation Learning updates (Oh et al. 2018) on scene-balanced chunks of stored delivering episodes.
+
+    L_sil = coef * [ -log pi(a|s) * clip((R - V)/sigma_ext, 0, adv_clip)  +  value_coef * 0.5 * max(R_n - V_n, 0)^2 ]
+    in the critic's PopArt-normalised units, restricted to genuine decision steps (>= 2 legal actions).
+    """
+    stats = {"sil_pol": 0.0, "sil_val": 0.0, "sil_pos": 0.0, "sil_adv": 0.0, "sil_n": 0.0}
+    n_upd = int(s_cfg.get("updates_per_iter", 2))
+    n_chunks = int(s_cfg.get("batch_chunks", 32))
+    coef = float(s_cfg.get("coef", 0.5))
+    v_coef = float(s_cfg.get("value_coef", 0.1))
+    adv_clip = float(s_cfg.get("adv_clip", 3.0))
+    done = 0
+    for _ in range(n_upd):
+        smp = sil.sample(n_chunks, chunk_len)
+        if smp is None:
+            break
+        n = int(smp["returns"].shape[0])
+        L = chunk_len
+        ego = torch.as_tensor(smp["ego_grid"], device=device).float()        # (n, L, 2, C, 9, 9)
+        ent = torch.as_tensor(smp["entities"], device=device).float()        # (n, L, 2, K, D)
+        em = torch.as_tensor(smp["entity_mask"], device=device)      # (n, L, 2, K)
+        gv = torch.as_tensor(smp["globals_vec"], device=device).float()      # (n, L, 2, G)
+        am = torch.as_tensor(smp["action_mask"], device=device)      # (n, L, 2, A)
+        act = torch.as_tensor(smp["actions"], device=device).long()  # (n, L, 2)
+        h0 = torch.as_tensor(smp["h0"], device=device).float()       # (n, 2, H)
+        rst = torch.as_tensor(smp["resets"], device=device)          # (n, L)
+        ret = torch.as_tensor(smp["returns"], device=device).float() # (n, L)
+        agent.train()
+        with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
+            logits, _, _ = agent.actor.forward_seq(
+                ego.transpose(1, 2).reshape(n * 2, L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
+                ent.transpose(1, 2).reshape(n * 2, L, MAX_ENT, D_ENT),
+                em.transpose(1, 2).reshape(n * 2, L, MAX_ENT),
+                gv.transpose(1, 2).reshape(n * 2, L, D_GLOB),
+                h0.reshape(1, n * 2, agent.hidden_dim),
+                resets=rst.unsqueeze(1).expand(n, 2, L).reshape(n * 2, L),
+            )
+            ve_pred, _ = agent.critic(
+                ego[:, :, 0].reshape(n * L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
+                ego[:, :, 1].reshape(n * L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
+                ent[:, :, 0].reshape(n * L, MAX_ENT, D_ENT),
+                em[:, :, 0].reshape(n * L, MAX_ENT),
+                gv[:, :, 0].reshape(n * L, D_GLOB),
+                gv[:, :, 1].reshape(n * L, D_GLOB),
+            )
+        am_f = am.transpose(1, 2).reshape(n * 2, L, MAX_ACTIONS).clone()
+        am_f[..., MAX_ENT * NUM_ENTITY_SKILLS] |= ~am_f.any(dim=-1)
+        dist = torch.distributions.Categorical(logits=logits.float().masked_fill(~am_f, -1e9))
+        lp = dist.log_prob(act.transpose(1, 2).reshape(n * 2, L))
+        dec = (am_f.sum(dim=-1) > 1).float()
+        r_n = agent.critic.v_ext_head.normalize(ret.reshape(n * L))
+        v_n = agent.critic.v_ext_head.normalize(ve_pred.float().reshape(n * L))
+        gap = (r_n - v_n).reshape(n, L)
+        adv = gap.detach().clamp(min=0.0, max=adv_clip)
+        adv_a = adv.unsqueeze(1).expand(n, 2, L).reshape(n * 2, L)
+        den = dec.sum().clamp_min(1.0)
+        pol_loss = -(lp * adv_a * dec).sum() / den
+        val_loss = 0.5 * (gap.clamp(min=0.0) ** 2).mean()
+        loss = coef * (pol_loss + v_coef * val_loss)
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)
+        scaler.step(opt)
+        scaler.update()
+        done += 1
+        stats["sil_pol"] += float(pol_loss.item())
+        stats["sil_val"] += float(val_loss.item())
+        stats["sil_pos"] += float(((adv_a > 0).float() * dec).sum().item() / den.item())
+        stats["sil_adv"] += float(adv.mean().item())
+    if done:
+        for k in ("sil_pol", "sil_val", "sil_pos", "sil_adv"):
+            stats[k] = round(stats[k] / done, 5)
+    stats["sil_n"] = float(done)
+    return stats
 
 
 def train_native(cfg: Dict[str, Any]) -> str:
@@ -643,7 +787,8 @@ def train_native(cfg: Dict[str, Any]) -> str:
             dt_ref = float(p_cfg.get("dt_ref", 0.65))
             adv_ext, ret_ext = compute_gae_vec_exact(
                 buf.r_ext, buf.v_ext, last_ve_np, buf.terminated, buf.truncated, buf.final_v_ext,
-                gamma=float(p_cfg.get("gamma", 0.995)), lam=float(p_cfg.get("gae_lambda", 0.95)),
+                gamma=float(p_cfg.get("gamma", 0.995)),
+                lam=float(p_cfg.get("gae_lambda_ext", p_cfg.get("gae_lambda", 0.95))),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
             adv_int, ret_int = compute_gae_vec_exact(
@@ -1043,6 +1188,21 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     )
     seeded_envs: set[int] = set()
 
+    # v4.13 Self-Imitation Learning success replay (optional, config `sil.enabled`)
+    s_cfg = cfg.get("sil") or {}
+    sil: Optional[SILReplay] = None
+    if bool(s_cfg.get("enabled", False)):
+        sil = SILReplay(
+            gamma=float(p_cfg.get("gamma", 0.995)),
+            dt_ref=float(p_cfg.get("dt_ref", 0.65)),
+            top_k=int(s_cfg.get("top_k", 8)),
+            min_len=chunk_len,
+            seed=seed,
+            scenes=s_cfg.get("scenes"),
+        )
+        print(f"[NativeV4-2P-ASYNC] SIL enabled: {s_cfg}", flush=True)
+    sil_stats: Dict[str, float] = {}
+
     # Match SHM float16 storage in async mode: eliminates ~552ms CPU fp16->fp32 cast & halves PCIe H2D traffic!
     buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim, obs_dtype=np.float16)
     term_cs_buf = np.zeros((T, B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
@@ -1152,6 +1312,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                         _acc_scene(str(ep_sc_name), "deliv_sum", float(ep_del))
                     if plr is not None and ep_sc_name:
                         plr.record_episode(str(ep_sc_name), float(ep_sc), float(ep_del), steps=ep_steps)
+                if sil is not None:
+                    sil_ingest_slot(sil, pool.views, item)
                 if lag > max_policy_lag:
                     stale_dropped += 1
                     # Keep episodic memory aligned on reset boundaries
@@ -1308,7 +1470,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             dt_ref = float(p_cfg.get("dt_ref", 0.65))
             adv_ext, ret_ext = compute_gae_vec_exact(
                 buf.r_ext, buf.v_ext, last_ve_np, buf.terminated, buf.truncated, buf.final_v_ext,
-                gamma=float(p_cfg.get("gamma", 0.995)), lam=float(p_cfg.get("gae_lambda", 0.95)),
+                gamma=float(p_cfg.get("gamma", 0.995)),
+                lam=float(p_cfg.get("gae_lambda_ext", p_cfg.get("gae_lambda", 0.95))),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
             # Intrinsic stream is NON-episodic (Burda et al. 2018 RND): never cut at episode boundaries.
@@ -1542,6 +1705,12 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 if early_stop:
                     break
 
+            if sil is not None and upd >= start_upd + int(s_cfg.get("start_after_updates", 0)):
+                sil_stats = run_sil_updates(
+                    sil, agent, opt, scaler, s_cfg, chunk_len, device, use_amp, amp_dtype,
+                    float(p_cfg.get("max_grad_norm", 0.5)),
+                )
+
             upd_sec = time.time() - t_u0
 
             # 6. Atomic weight sync to GPU Inference Server + live PLR probabilities broadcast!
@@ -1635,7 +1804,11 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "kl": round(float(np.mean(kl_m)), 5),
                 "rnd_loss": round(float(rnd_loss), 5),
                 **(plr.summary() if plr is not None else {}),
+                **(sil_stats if sil is not None else {}),
+                **({k: v for k, v in sil.summary().items() if k != "sil_by_scene"} if sil is not None else {}),
             }
+            if sil is not None and upd % int(cfg.get("save_every_updates", 20)) == 0:
+                rec["sil_by_scene"] = sil.summary()["sil_by_scene"]
             with open(metrics_path, "a", encoding="utf-8") as mf:
                 mf.write(json.dumps(rec) + "\n")
             if upd == 1 or upd % 2 == 0:
@@ -1662,6 +1835,14 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     + (f" succT{int(plr.unlocked_tiers) - 1}={plr.frontier_success():.2f}" if plr is not None else ""),
                     flush=True,
                 )
+                if sil is not None:
+                    print(
+                        f"    sil: eps={rec['sil_eps']} scenes={rec['sil_scenes']} seen={rec['sil_seen']} succ={rec['sil_succ']} "
+                        f"ins={rec['sil_ins']} gaps={rec['sil_gaps']} mism={rec['sil_mismatch']} | "
+                        f"n={sil_stats.get('sil_n', 0):.0f} pol={sil_stats.get('sil_pol', 0.0):.4f} val={sil_stats.get('sil_val', 0.0):.4f} "
+                        f"pos={sil_stats.get('sil_pos', 0.0):.3f} adv={sil_stats.get('sil_adv', 0.0):.3f}",
+                        flush=True,
+                    )
 
             if upd % int(cfg.get("save_every_updates", 20)) == 0:
                 tot_tr = sum(d["trajs"] for d in scene_win.values()) or 1.0

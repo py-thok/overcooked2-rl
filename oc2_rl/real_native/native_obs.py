@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -70,7 +70,8 @@ def canonical_ingredient_name(raw: Optional[str]) -> str:
 
 # Entity & Observation dimensions (v4.1)
 MAX_ENT = 96
-D_ENT = 64
+D_ENT = 72               # v4.13: +8 teammate/self intent dims (64..71), see apply_intent_features()
+D_ENT_V412 = 64          # pre-v4.13 checkpoints (zero-padded on warm start)
 D_GLOB = 32
 EGO_GRID_C = 10
 EGO_GRID_SZ = 9
@@ -1651,6 +1652,79 @@ class NativeObsBuilderV4:
             action_mask=amask,
             curiosity_state=curiosity_vec,
         )
+
+
+# =====================================================================
+# v4.13 Teammate-Intent Token Features (entity dims 64..71)
+# =====================================================================
+INTENT_MATE_SKILL0 = 64   # 64/65/66: teammate's latest INTERACT / WORK / THROW_AT targets this entity
+INTENT_SELF = 67          # my own latest entity action targets this entity (any skill)
+INTENT_MATE_WAIT = 68     # (teammate token only) teammate's latest action was WAIT
+INTENT_MATE_DX = 69       # (teammate token only) teammate's latest RAW_MOVE direction, D4 frame
+INTENT_MATE_DZ = 70
+INTENT_MATE_STATUS = 71   # (teammate token only) +1 skill in progress, -1 stalled, 0 idle/done
+
+_ACTIVE_STATUSES = ("moving", "working")
+
+
+def apply_intent_features(
+    obs_pair: List[NativeObsV4],
+    acts: Sequence[Tuple[int, int, float, float]],
+    statuses: Sequence[str],
+    player_ids: Sequence[int],
+    sym_id: int = 0,
+) -> None:
+    """Write both chefs' latest decoded skill intents into each chef's entity tokens (in place).
+
+    Pure decentralised-execution signal: each actor sees WHICH entity its teammate is currently working
+    towards (and with which skill) plus its own latest target, so the two independent actors can avoid
+    duplicating work and coordinate hand-offs/boarding without any shared policy. `acts[ci]` is the
+    decoded `(op, target_id, world_dx, world_dz)` of chef ci; `statuses[ci]` the C# skill status.
+    """
+    for self_idx in range(min(2, len(obs_pair))):
+        mate_idx = 1 - self_idx
+        ob = obs_pair[self_idx]
+        ent, eids, emask = ob.entities, ob.entity_ids, ob.entity_mask
+        ent[:, INTENT_MATE_SKILL0:D_ENT] = 0.0
+        n_valid = int(emask.sum())
+
+        def _strength(ci: int) -> float:
+            st = statuses[ci] if ci < len(statuses) else ""
+            return 1.0 if st in _ACTIVE_STATUSES else 0.5
+
+        # Teammate's entity-targeted intent
+        if mate_idx < len(acts):
+            m_op, m_tid, m_dx, m_dz = acts[mate_idx]
+            m_tid = int(m_tid)
+            if m_op in (OP_INTERACT, OP_WORK, OP_THROW_AT) and m_tid != 0:
+                sk = 0 if m_op == OP_INTERACT else (1 if m_op == OP_WORK else 2)
+                val = _strength(mate_idx)
+                hit = (eids[:n_valid] == m_tid)
+                # Self token carries uid 0: mark it when the teammate targets ME (e.g. throws/passes to me).
+                my_pid = int(player_ids[self_idx]) if self_idx < len(player_ids) else 0
+                if my_pid != 0 and m_tid == my_pid and n_valid > 0:
+                    hit = hit.copy()
+                    hit[0] = True
+                ent[:n_valid][hit, INTENT_MATE_SKILL0 + sk] = val
+            # Teammate token summary (WAIT / RAW_MOVE direction / skill status)
+            mate_tok = np.nonzero(ent[:n_valid, ENT_KIND_TO_IDX["teammate"]] > 0.5)[0]
+            if mate_tok.size > 0:
+                mt = int(mate_tok[0])
+                if m_op == OP_WAIT:
+                    ent[mt, INTENT_MATE_WAIT] = 1.0
+                elif m_op == OP_RAW_MOVE:
+                    dx_s, dz_s = apply_d4_vec(float(m_dx), float(m_dz), sym_id)
+                    ent[mt, INTENT_MATE_DX] = _clip(dx_s, -1.0, 1.0)
+                    ent[mt, INTENT_MATE_DZ] = _clip(dz_s, -1.0, 1.0)
+                st_m = statuses[mate_idx] if mate_idx < len(statuses) else ""
+                ent[mt, INTENT_MATE_STATUS] = 1.0 if st_m in _ACTIVE_STATUSES else (-1.0 if st_m == "stalled" else 0.0)
+
+        # My own latest entity-targeted intent (explicit self-commitment memory)
+        if self_idx < len(acts):
+            s_op, s_tid, _, _ = acts[self_idx]
+            s_tid = int(s_tid)
+            if s_op in (OP_INTERACT, OP_WORK, OP_THROW_AT) and s_tid != 0:
+                ent[:n_valid][eids[:n_valid] == s_tid, INTENT_SELF] = _strength(self_idx)
 
 
 # Backward-compatible aliases
