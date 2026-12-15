@@ -65,6 +65,10 @@ class SILReplay:
         self.n_gaps = 0
         self.n_mismatch = 0
 
+    def set_scene_filter(self, scenes: Optional[Sequence[str]]) -> None:
+        """Replace the whitelist (already-stored episodes of dropped scenes are kept until evicted)."""
+        self.scene_filter = set(scenes) if scenes else None
+
     # ------------------------------------------------------------------ ingestion
     def _reset_pending(self, gid: int) -> None:
         self._pend[gid] = {k: [] for k in SIL_KEYS + ("r_ext", "dt", "terminated")}

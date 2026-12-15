@@ -200,3 +200,12 @@ def test_sil_scene_filter_only_stores_whitelisted_scenes():
     _feed(sil, 1, T=16, n_chunks=12, ep_len=40, deliver_at=20, score=40.0, scene="s_drop", rng=rng)
     _feed(sil, 2, T=16, n_chunks=12, ep_len=40, deliver_at=20, score=40.0, scene="s_keep", rng=rng)
     assert "s_drop" not in sil.buffers and len(sil.buffers["s_keep"]) >= 1
+
+
+def test_plr_frontier_scenes_include_uniced_holdouts():
+    from oc2_rl.real_native.real_plr import RealCampaignPLR
+    plr = RealCampaignPLR(tiers=[["a", "b"], ["c", "d"]], start_unlocked_tiers=2)
+    for _ in range(12):
+        plr.record_episode("a", 50.0, 2.0)
+        plr.record_episode("b", -150.0, 0.0)
+    assert set(plr.frontier_scenes()) == {"c", "d", "b"}

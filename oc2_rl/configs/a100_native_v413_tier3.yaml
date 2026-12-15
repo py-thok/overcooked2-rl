@@ -137,23 +137,5 @@ sil:                            # v4.13 Self-Imitation Learning success replay (
   coef: 0.5
   value_coef: 0.1
   adv_clip: 3.0
-  scenes:                       # Tier-3 frontier only
-    - MovingPlatform2
-    - MovingPlatform3
-    - MovingPlatform4
-    - MovingPlatform5
-    - s_balloon_5_2
-    - s_wizard_school_3_4
-    - s_dynamic_stage_03
-    - s_balloon_6_4
-    - s_space_6_2
-    - s_sushi_5_1
-    - s_space_6_5_GTG
-    - s_city_h1
-    - s_city_h2
-    - s_city_h3
-    - s_city_h4
-    - s_city_h5
-    - s_city_h6
-    - s_city_h7
-    - s_city_h8
+  scenes:                       # live PLR frontier pool = Tier 3 + un-iced lower-tier holdouts (e.g. s_balloon_2_2)
+    - frontier

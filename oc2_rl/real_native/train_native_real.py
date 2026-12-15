@@ -1198,10 +1198,21 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             top_k=int(s_cfg.get("top_k", 8)),
             min_len=chunk_len,
             seed=seed,
-            scenes=s_cfg.get("scenes"),
         )
         print(f"[NativeV4-2P-ASYNC] SIL enabled: {s_cfg}", flush=True)
     sil_stats: Dict[str, float] = {}
+    _sil_spec = [str(x) for x in (s_cfg.get("scenes") or [])]
+
+    def _refresh_sil_filter() -> None:
+        """`sil.scenes` may list scene names and/or the token `frontier` (= live PLR frontier pool, incl. un-iced holdouts)."""
+        if sil is None or not _sil_spec:
+            return
+        names = {x for x in _sil_spec if x != "frontier"}
+        if "frontier" in _sil_spec and plr is not None:
+            names.update(plr.frontier_scenes())
+        sil.set_scene_filter(sorted(names))
+
+    _refresh_sil_filter()
 
     # Match SHM float16 storage in async mode: eliminates ~552ms CPU fp16->fp32 cast & halves PCIe H2D traffic!
     buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim, obs_dtype=np.float16)
@@ -1285,6 +1296,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 float(c_cfg.get("int_coef_end", 0.04)) - float(c_cfg.get("int_coef_start", 0.35))
             ) * progress
 
+            _refresh_sil_filter()
             # 1. Gather B_TRAJ fresh completed length-T trajectories (ZERO barrier wait for slow/resetting actors!)
             t_w0 = time.time()
             collected: List[Dict[str, Any]] = []

@@ -200,6 +200,15 @@ class RealCampaignPLR:
         tot = sum(out.values()) or 1.0
         return {s: p / tot for s, p in out.items()}
 
+    def frontier_scenes(self) -> List[str]:
+        """Current frontier pool: newest unlocked tier + any lower-tier scene that has not broken the ice yet."""
+        pool = list(self.tiers[self.unlocked_tiers - 1])
+        for ti in range(self.unlocked_tiers - 1):
+            for s in self.tiers[ti]:
+                if self.visits[s] < 10 or self.deliv_ema[s] < self.unlock_min_deliv:
+                    pool.append(s)
+        return pool
+
     def sampling_distribution(self) -> Tuple[List[str], List[float]]:
         """Return exact normalized (scenes, probs) distribution for async actor shards."""
         unlocked = self.unlocked_scenes()
