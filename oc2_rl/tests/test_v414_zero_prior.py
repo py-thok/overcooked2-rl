@@ -37,6 +37,7 @@ from oc2_rl.real_native.native_obs import (
     MAX_ING_SLOTS,
     NATIVE_CURIOSITY_DIM,
     V414_CUR_PROC_DIM,
+    V414_CUR_SLICES,
     V414_SLOT_OFFSET,
     NativeObsBuilderV4,
     apply_intent_features,
@@ -455,8 +456,31 @@ def test_v414_curiosity_collapses_combinatorial_mixer_basin_and_fixes_pour_mix()
     # Putting that OvenCakeTin onto the Oven advances z[10] > 0!
     st_on_oven = json.loads(json.dumps(st_poured))
     st_on_oven["items"][0]["on_cooker"] = True
+    st_on_oven["items"][0]["host_kind"] = "cooker_station"
     z_on_oven = b.build_pair(st_on_oven)[0].curiosity_state[:V414_CUR_PROC_DIM]
     assert z_on_oven[10] > 0.0
+
+    # Dual-handler utensil_mixer_01 (s_balloon_6_4: has BOTH mix_time AND cook_time=OvenCakeTin!):
+    # On mixing_station -> z[10] == 0.0; moved onto Oven (host_kind == "cooker_station") -> z[10] > 0.0!
+    st_dual_mix = json.loads(json.dumps(st_empty))
+    st_dual_mix["items"] = [{
+        "id": 503, "name": "utensil_mixer_01", "kind": "utensil", "pos": [1.0, 0.0, 4.0],
+        "host_id": 106, "host_kind": "mixing_station", "on_cooker": True,
+        "mix_time": 12.0, "mix_progress": 12.0, "is_mixed": True,
+        "cook_time": 10.0, "cook_progress": 0.0, "cook_step": "OvenCakeTin", "is_cooked": False,
+        "contents": [
+            {"kind": "ingredient", "name": "Flour"},
+            {"kind": "ingredient", "name": "Egg"},
+            {"kind": "ingredient", "name": "Honeycomb"},
+        ],
+    }]
+    z_dual_mix = b.build_pair(st_dual_mix)[0].curiosity_state[:V414_CUR_PROC_DIM]
+    assert z_dual_mix[8] > 0.0 and z_dual_mix[10] == 0.0
+    st_dual_oven = json.loads(json.dumps(st_dual_mix))
+    st_dual_oven["items"][0]["host_id"] = 107
+    st_dual_oven["items"][0]["host_kind"] = "cooker_station"
+    z_dual_oven = b.build_pair(st_dual_oven)[0].curiosity_state[:V414_CUR_PROC_DIM]
+    assert z_dual_oven[10] > 0.0, "Dual-handler utensil_mixer_01 placed in Oven must advance mix_on_stg2 (dim 10)!"
 
     # Finishing baking advances z[13] & z[14] > 0!
     st_baked = json.loads(json.dumps(st_on_oven))
@@ -467,42 +491,44 @@ def test_v414_curiosity_collapses_combinatorial_mixer_basin_and_fixes_pour_mix()
 
 
 def test_v414_factored_curiosity_zero_cartesian_resurrection():
-    """Theorem 4: Advancing Channel 1 (topology) NEVER resurrects exhausted states in Channel 0 (physical transforms)."""
-    slices = ((0, V414_CUR_PROC_DIM), (V414_CUR_PROC_DIM, NATIVE_CURIOSITY_DIM))
-    tr = FactoredEpisodicNoveltyTracker(num_envs=1, slices=slices, weights=(1.0, 1.0))
-    rnd = FactoredRNDModule(slices=slices, weights=(1.0, 1.0), feat_dim=64)
+    """Theorem 4 (4-way): Chopping, cooking/mixing, plating, and topology NEVER resurrect each other."""
+    slices = V414_CUR_SLICES
+    tr = FactoredEpisodicNoveltyTracker(num_envs=1, slices=slices, weights=(0.5, 1.0, 1.2, 1.0))
+    rnd = FactoredRNDModule(slices=slices, weights=(0.5, 1.0, 1.2, 1.0), feat_dim=128)
 
     z0 = np.zeros(NATIVE_CURIOSITY_DIM, dtype=np.float32)
-    z_cook = z0.copy()
-    z_cook[4] = 0.5
-    z_cook_topo1 = z_cook.copy()
-    z_cook_topo1[34] = 1.0  # ever_on_dyn flips 0 -> 1
-    z_back_topo1 = z0.copy()
-    z_back_topo1[34] = 1.0  # proc returns to 0 while topo stays 1
+    z_chop1 = z0.copy(); z_chop1[1] = 0.5; z_chop1[2] = 0.5
+    z_chop1_mix1 = z_chop1.copy(); z_chop1_mix1[4] = 0.5; z_chop1_mix1[7] = 0.25
+    z_chop0_mix1 = z0.copy(); z_chop0_mix1[4] = 0.5; z_chop0_mix1[7] = 0.25
+    z_chop1_mix1_topo1 = z_chop1_mix1.copy(); z_chop1_mix1_topo1[34] = 1.0
 
     tr.seed_one(0, z0)
-    # Step 1: proc 0 -> z_cook (Channel 0 novel!)
-    r1, ch1 = tr.score_transition_one(0, z0, z_cook, [1.0, 1.0])
-    assert ch1[0] > 0.0 and ch1[1] == 0.0 and r1 > 0.0
+    # Step 1: chop 0 -> chop1 (Channel 0 novel!)
+    r1, ch1 = tr.score_transition_one(0, z0, z_chop1, [1.0, 1.0, 1.0, 1.0])
+    assert ch1[0] > 0.0 and ch1[1] == 0.0 and ch1[2] == 0.0 and ch1[3] == 0.0 and r1 > 0.0
 
-    # Step 2: topo 0 -> 1 while proc stays z_cook (Channel 1 novel, Channel 0 unchanged!)
-    r2, ch2 = tr.score_transition_one(0, z_cook, z_cook_topo1, [1.0, 1.0])
-    assert ch2[0] == 0.0 and ch2[1] > 0.0 and r2 > 0.0
+    # Step 2: start mixing while chopped stays chop1 (ONLY Channel 1 fires!)
+    r2, ch2 = tr.score_transition_one(0, z_chop1, z_chop1_mix1, [1.0, 1.0, 1.0, 1.0])
+    assert ch2[0] == 0.0 and ch2[1] > 0.0 and ch2[2] == 0.0 and ch2[3] == 0.0 and r2 > 0.0
 
-    # Step 3: proc goes back to 0 while topo stays 1 (ALREADY seen in Channel 0's _seen -> MUST be 0.0!)
-    r3, ch3 = tr.score_transition_one(0, z_cook_topo1, z_back_topo1, [1.0, 1.0])
-    assert ch3[0] == 0.0 and ch3[1] == 0.0 and r3 == 0.0, f"Cartesian resurrection occurred! r3={r3}, ch3={ch3}"
+    # Step 3: chop returns to 0 while mixing stays mix1 (chop=0 ALREADY seen in Channel 0 -> 0.0!)
+    r3, ch3 = tr.score_transition_one(0, z_chop1_mix1, z_chop0_mix1, [1.0, 1.0, 1.0, 1.0])
+    assert r3 == 0.0 and all(x == 0.0 for x in ch3), f"Chopping resurrected by mixing! ch3={ch3}"
 
-    # Step 4: proc returns to z_cook while topo stays 1 (ALREADY seen in Channel 0 -> MUST be 0.0!)
-    r4, ch4 = tr.score_transition_one(0, z_back_topo1, z_cook_topo1, [1.0, 1.0])
-    assert ch4[0] == 0.0 and ch4[1] == 0.0 and r4 == 0.0, f"Cartesian resurrection occurred! r4={r4}, ch4={ch4}"
+    # Step 4: chop returns to chop1 while mixing stays mix1 (chop1 ALREADY seen in Channel 0 -> 0.0!)
+    r4, ch4 = tr.score_transition_one(0, z_chop0_mix1, z_chop1_mix1, [1.0, 1.0, 1.0, 1.0])
+    assert r4 == 0.0 and all(x == 0.0 for x in ch4), f"Chopping resurrected by mixing! ch4={ch4}"
 
-    # Verify FactoredRNDModule forward + predictor update runs cleanly
-    z_batch = torch.from_numpy(np.stack([z0, z_cook, z_cook_topo1, z_back_topo1], axis=0))
+    # Step 5: topo flips 0 -> 1 (ONLY Channel 3 fires!)
+    r5, ch5 = tr.score_transition_one(0, z_chop1_mix1, z_chop1_mix1_topo1, [1.0, 1.0, 1.0, 1.0])
+    assert ch5[0] == 0.0 and ch5[1] == 0.0 and ch5[2] == 0.0 and ch5[3] > 0.0 and r5 > 0.0
+
+    # Verify FactoredRNDModule forward + predictor update runs cleanly across all 4 channels
+    z_batch = torch.from_numpy(np.stack([z0, z_chop1, z_chop1_mix1, z_chop1_mix1_topo1], axis=0))
     rnd.warmup_stats(z_batch)
     mods = rnd.compute_modulators(z_batch)
-    assert len(mods) == 2 and all(m.shape == (4,) and torch.all(m >= 1.0) for m in mods)
-    loss = rnd.update_predictors(z_batch, [np.array([0, 1, 0, 1]), np.array([0, 0, 1, 0])])
+    assert len(mods) == 4 and all(m.shape == (4,) and torch.all(m >= 1.0) for m in mods)
+    loss = rnd.update_predictors(z_batch, [np.array([0, 1, 0, 0]), np.array([0, 0, 1, 0]), np.array([0, 0, 0, 0]), np.array([0, 0, 0, 1])])
     assert np.isfinite(loss)
 
 

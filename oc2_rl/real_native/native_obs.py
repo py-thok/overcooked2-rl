@@ -81,8 +81,13 @@ V414_SLOT_STG1_OFF = 88
 V414_SLOT_STG2_OFF = 136
 V414_SLOT_DIM = 8 + 8 + 8 * NUM_COOK_STEPS * 2  # 112
 D_ENT_V414 = D_ENT + V414_SLOT_DIM              # 184
-V414_CUR_PROC_DIM = 32   # Channel 0: S_K x D4-invariant physical transformation subspace
-V414_CUR_TOPO_DIM = 16   # Channel 1: strictly monotonic physical topology subspace (32 + 16 = 48)
+V414_CUR_CHOP_SLICE = (0, 4)    # Channel 0: bounded chopping subspace (<=12 states, zero resurrection)
+V414_CUR_COOK_SLICE = (4, 16)   # Channel 1: stage-1 mixing & stage-2 cooking subspace (S_K-invariant)
+V414_CUR_PLATE_SLICE = (16, 28) # Channel 2: plating, washing & deliveries subspace (S_K-invariant)
+V414_CUR_TOPO_SLICE = (32, 48)  # Channel 3: strictly monotonic physical topology subspace
+V414_CUR_SLICES = (V414_CUR_CHOP_SLICE, V414_CUR_COOK_SLICE, V414_CUR_PLATE_SLICE, V414_CUR_TOPO_SLICE)
+V414_CUR_PROC_DIM = 32          # Legacy boundary: proc [0..32) vs topo [32..48)
+V414_CUR_TOPO_DIM = 16
 D_GLOB = 32
 EGO_GRID_C = 10
 EGO_GRID_SZ = 9
@@ -984,7 +989,13 @@ class NativeObsBuilderV4:
                     clean_ut_items = [x for x in c_items if not x[3]]
                     n_ing_ut = len(clean_ut_items) if clean_ut_items else len(cnts)
                     n_dist_ut = len({x[0] for x in clean_ut_items}) if clean_ut_items else (1 if cnts else 0)
-                    is_stg2_container = ("cook_time" in it) and ("mix_time" not in it)
+                    is_stg2_pour_container = ("cook_time" in it) and ("mix_time" not in it)
+                    # Dual-handler utensils (e.g. utensil_mixer_01 on s_balloon_6_4 has BOTH mix_time & cook_time=OvenCakeTin!)
+                    # transition to stage 2 when placed onto a non-mixing cooker station (host_kind != "mixing_station").
+                    if "host_kind" in it:
+                        on_non_mixer_cooker = on_cooker and (str(it.get("host_kind") or "") != "mixing_station")
+                    else:
+                        on_non_mixer_cooker = on_cooker and (is_stg2_pour_container or (cp > 0.01))
                     if active_cook and n_ing_ut > 0:
                         n_in_pots_active += n_ing_ut
                         n_ut_dist_sum += n_dist_ut
@@ -996,10 +1007,10 @@ class NativeObsBuilderV4:
                         mix_prog_sum += math.floor(min(max(mp, 0.0) / mt, 1.0) * 4.0) * 0.25
                         if is_mixed_done:
                             n_mixed_done_ut += 1
-                        if c_mixed and is_stg2_container:
+                        if c_mixed and is_stg2_pour_container:
                             n_mixed_in_stg2_ut += 1
-                            if on_cooker:
-                                n_mixed_on_stg2_cooker += 1
+                        if is_mixed_done and ("cook_time" in it) and on_non_mixer_cooker:
+                            n_mixed_on_stg2_cooker += 1
                         if is_cooked_done:
                             n_cooked_done_ut += 1
                             if n_dist_ut > max_cooked_dist:
@@ -1015,7 +1026,8 @@ class NativeObsBuilderV4:
                 cn = canonical_ingredient_name(str(on)) if on else ""
                 if is_workable:
                     wp = float(it.get("work_progress") or 0.0)
-                    work_prog_sum += math.floor(min(max(wp, 0.0), 1.0) * 8.0) * 0.125
+                    # Coarse 1/4 quantization keeps Channel-0 chopping strictly bounded (<=12 states, zero chop-spam!)
+                    work_prog_sum += math.floor(min(max(wp, 0.0), 1.0) * 4.0) * 0.25
                     if not it.get("is_held"):
                         if "host_kind" in it:
                             on_brd = (str(it.get("host_kind") or "") == "chopping_board")
@@ -1043,11 +1055,11 @@ class NativeObsBuilderV4:
         )
         rnd = state.get("round") or {}
 
-        # Channel 0 [0..31]: S_K x D4-invariant physical transformation subspace
-        v[0] = min(n_raw_on_board / 4.0, 2.0)
-        v[1] = min(work_prog_sum / 4.0, 2.5)
-        v[2] = min(n_chopped_total / 4.0, 2.0)
-        v[3] = min(len(chopped_distinct) / 4.0, 2.0)
+        # Channel 0 [0..3]: Bounded S_K-invariant chopping subspace (capped at 2 items -> exhausts cleanly!)
+        v[0] = min(n_raw_on_board / 2.0, 1.0)
+        v[1] = min(work_prog_sum / 2.0, 1.0)
+        v[2] = min(n_chopped_total / 2.0, 1.0)
+        v[3] = min(len(chopped_distinct) / 2.0, 1.0)
         v[4] = min(n_in_pots_active / 6.0, 2.0)
         v[5] = min(max_ut_dist / 4.0, 2.0)
         v[6] = min(n_ut_dist_sum / 6.0, 2.0)

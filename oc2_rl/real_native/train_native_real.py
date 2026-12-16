@@ -52,7 +52,7 @@ from oc2_rl.real_native.native_obs import (
     MAX_ENT,
     NATIVE_CURIOSITY_DIM,
     NUM_ENTITY_SKILLS,
-    V414_CUR_PROC_DIM,
+    V414_CUR_SLICES,
     ent_dim_for_version,
 )
 from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
@@ -562,8 +562,13 @@ def train_native(cfg: Dict[str, Any]) -> str:
     sk_augment = bool(e_cfg.get("sk_augment", sk_equivariant))
     d_ent = ent_dim_for_version(obs_version)
     factored_cur = bool(c_cfg.get("factored", obs_version == "v414"))
-    cur_weights = (float(c_cfg.get("w_proc", 1.0)), float(c_cfg.get("w_topo", 1.0)))
-    cur_slices = ((0, V414_CUR_PROC_DIM), (V414_CUR_PROC_DIM, NATIVE_CURIOSITY_DIM))
+    cur_slices = V414_CUR_SLICES
+    cur_weights = (
+        float(c_cfg.get("w_chop", 0.5)),
+        float(c_cfg.get("w_cook", 1.0)),
+        float(c_cfg.get("w_plate", 1.2)),
+        float(c_cfg.get("w_topo", 1.0)),
+    )
     episodic_int = bool(p_cfg.get("episodic_int", obs_version == "v414"))
     ev_debiased_adv = bool(p_cfg.get("ev_debiased_adv", obs_version == "v414"))
     ev_floor_frac = float(p_cfg.get("ev_floor_frac", 0.25))
@@ -1212,8 +1217,13 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     sk_augment = bool(e_cfg.get("sk_augment", sk_equivariant))
     d_ent = ent_dim_for_version(obs_version)
     factored_cur = bool(c_cfg.get("factored", obs_version == "v414"))
-    cur_weights = (float(c_cfg.get("w_proc", 1.0)), float(c_cfg.get("w_topo", 1.0)))
-    cur_slices = ((0, V414_CUR_PROC_DIM), (V414_CUR_PROC_DIM, NATIVE_CURIOSITY_DIM))
+    cur_slices = V414_CUR_SLICES
+    cur_weights = (
+        float(c_cfg.get("w_chop", 0.5)),
+        float(c_cfg.get("w_cook", 1.0)),
+        float(c_cfg.get("w_plate", 1.2)),
+        float(c_cfg.get("w_topo", 1.0)),
+    )
     episodic_int = bool(p_cfg.get("episodic_int", obs_version == "v414"))
     ev_debiased_adv = bool(p_cfg.get("ev_debiased_adv", obs_version == "v414"))
     ev_floor_frac = float(p_cfg.get("ev_floor_frac", 0.25))
@@ -1584,6 +1594,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             done_arr = np.logical_or(buf.terminated, buf.truncated)
             rint_proc_mean = 0.0
             rint_topo_mean = 0.0
+            rint_ch_means = [0.0, 0.0, 0.0, 0.0]
             if factored_cur:
                 chg_masks_f = [
                     (np.linalg.norm(term_cs_buf[..., s:e] - buf.curiosity_state[..., s:e], axis=-1) > 1e-3).astype(np.float32)
@@ -1616,8 +1627,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                             ep_nov.reset_env(gid)
                             nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
                             ep_nov.seed_one(gid, nxt_cs)
-                rint_proc_mean = float(r_ch_sum[0] / max(T * B_TRAJ, 1))
-                rint_topo_mean = float(r_ch_sum[1] / max(T * B_TRAJ, 1)) if len(r_ch_sum) > 1 else 0.0
+                denom_tb = max(T * B_TRAJ, 1)
+                rint_ch_means = [float(r_ch_sum[i] / denom_tb) for i in range(len(cur_slices))]
+                rint_proc_mean = float(sum(rint_ch_means[:-1]))
+                rint_topo_mean = float(rint_ch_means[-1]) if len(rint_ch_means) > 1 else 0.0
             else:
                 delta_cs = np.linalg.norm(term_cs_buf - buf.curiosity_state, axis=-1)
                 changed_mask = (delta_cs > 1e-3).astype(np.float32)
@@ -2041,6 +2054,9 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "eff_int_scale": round(float(eff_int_scale), 4),
                 "beta_eff_ratio": round(float(beta_eff_ratio), 4),
                 "rint_proc": round(float(rint_proc_mean), 4),
+                "rint_chop": round(float(rint_ch_means[0]), 4),
+                "rint_cook": round(float(rint_ch_means[1]), 4),
+                "rint_plate": round(float(rint_ch_means[2]), 4),
                 "rint_topo": round(float(rint_topo_mean), 4),
                 "infer_batch": round(infer_b_mean, 1),
                 "q_ready": q_ready,
