@@ -757,6 +757,8 @@ def train_native(cfg: Dict[str, Any]) -> str:
             op_counts = np.zeros(5, dtype=np.int64)
             changed_sum = 0.0
             changed_cnt = 0
+            z_eff_sync = np.zeros_like(term_cs_sync)
+            chg_sync = [np.zeros((T, E), dtype=np.float32) for _ in cur_slices] if factored_cur else []
 
             for t in range(T):
                 buf.ego_grid[t] = obs["ego_grid"]
@@ -804,11 +806,19 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 term_cs = np.stack([inf["terminal_curiosity_state"] for inf in infos], axis=0)
                 term_cs_sync[t] = term_cs
                 if factored_cur:
-                    with torch.no_grad():
-                        alphas_l = [a.cpu().numpy() for a in rnd.compute_modulators(torch.as_tensor(term_cs, device=device))]
+                    step_chg: List[List[bool]] = []
                     for idx_e in range(E):
-                        r_val, _ = ep_nov.score_transition_one(
-                            idx_e, buf.curiosity_state[t, idx_e], term_cs[idx_e],
+                        z_e, chg_e = ep_nov.advance_one(idx_e, buf.curiosity_state[t, idx_e], term_cs[idx_e])
+                        z_eff_sync[t, idx_e] = z_e
+                        step_chg.append(chg_e)
+                        for g_i, c_flag in enumerate(chg_e):
+                            if c_flag:
+                                chg_sync[g_i][t, idx_e] = 1.0
+                    with torch.no_grad():
+                        alphas_l = [a.cpu().numpy() for a in rnd.compute_modulators(torch.as_tensor(z_eff_sync[t], device=device))]
+                    for idx_e in range(E):
+                        r_val, _ = ep_nov.score_advanced_one(
+                            idx_e, z_eff_sync[t, idx_e], step_chg[idx_e],
                             [float(al[idx_e]) for al in alphas_l],
                         )
                         buf.r_int[t, idx_e] = r_val
@@ -920,13 +930,9 @@ def train_native(cfg: Dict[str, Any]) -> str:
             agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
             agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
             if factored_cur:
-                chg_masks = [
-                    (np.linalg.norm(term_cs_sync[..., s:e] - buf.curiosity_state[..., s:e], axis=-1) > 1e-3).astype(np.float32)
-                    for s, e in cur_slices
-                ]
                 rnd_loss = rnd.update_predictors(
-                    torch.as_tensor(term_cs_sync, device=device),
-                    chg_masks,
+                    torch.as_tensor(z_eff_sync, device=device),
+                    chg_sync,
                     update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
                 )
             else:
@@ -1089,7 +1095,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
             if obs_version == "v414":
                 chop_pct = 100.0 * float(np.mean(cs_flat[:, 1] > 0.01))
                 pot_pct = 100.0 * float(np.mean(cs_flat[:, 4] > 0.01))
-                plate_pct = 100.0 * float(np.mean(cs_flat[:, 16] > 0.01))
+                plate_pct = 100.0 * float(np.mean(cs_flat[:, 20] > 0.01))
             else:
                 chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
                 pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
@@ -1536,6 +1542,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             op_counts = np.zeros(5, dtype=np.int64)
             changed_sum = 0.0
             changed_cnt = 0
+            z_eff_sync = np.zeros_like(term_cs_sync)
+            chg_sync = [np.zeros((T, E), dtype=np.float32) for _ in cur_slices] if factored_cur else []
             buf.final_v_ext.fill(0.0)
             buf.final_v_int.fill(0.0)
             trunc_eval_meta: List[Tuple[int, int]] = []  # (t, b)
@@ -1596,37 +1604,55 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             rint_topo_mean = 0.0
             rint_ch_means = [0.0, 0.0, 0.0, 0.0]
             if factored_cur:
-                chg_masks_f = [
-                    (np.linalg.norm(term_cs_buf[..., s:e] - buf.curiosity_state[..., s:e], axis=-1) > 1e-3).astype(np.float32)
-                    for s, e in cur_slices
-                ]
+                # Pass 1: advance per-env monotonic high-water marks in exact chronological order
+                # (also resets on buf.resets[0, b] > 0.5 to close async stale-drop episode desync!)
+                z_eff_buf = np.zeros_like(term_cs_buf)
+                chg_masks_f = [np.zeros((T, B_TRAJ), dtype=np.float32) for _ in cur_slices]
+                seeded_hwm_new: set[int] = set()
+                for b, item in enumerate(collected):
+                    gid = int(item["env_id"])
+                    if (gid not in seeded_envs and gid not in seeded_hwm_new) or (buf.resets[0, b] > 0.5):
+                        ep_nov.reset_hwm_env(gid)
+                        ep_nov.seed_hwm_one(gid, buf.curiosity_state[0, b])
+                        seeded_hwm_new.add(gid)
+                    for t in range(T):
+                        z_e, chg_e = ep_nov.advance_one(gid, buf.curiosity_state[t, b], term_cs_buf[t, b])
+                        z_eff_buf[t, b] = z_e
+                        for g_i, c_flag in enumerate(chg_e):
+                            if c_flag:
+                                chg_masks_f[g_i][t, b] = 1.0
+                        if done_arr[t, b]:
+                            ep_nov.reset_hwm_env(gid)
+                            nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
+                            ep_nov.seed_hwm_one(gid, nxt_cs)
+                # Pass 2: single batched GPU RND modulation strictly over monotonic envelope z_eff_buf
                 with torch.no_grad():
                     alphas_f = [
                         a.cpu().numpy().reshape(T, B_TRAJ)
                         for a in rnd.compute_modulators(
-                            torch.as_tensor(term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
+                            torch.as_tensor(z_eff_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
                         )
                     ]
+                # Pass 3: score episodic kNN against exact matching episode trackers
                 r_ch_sum = np.zeros(len(cur_slices), dtype=np.float64)
                 for b, item in enumerate(collected):
                     gid = int(item["env_id"])
-                    if gid not in seeded_envs:
-                        ep_nov.seed_one(gid, buf.curiosity_state[0, b])
+                    if (gid not in seeded_envs) or (buf.resets[0, b] > 0.5):
+                        ep_nov.reset_tracker_env(gid)
+                        ep_nov.seed_tracker_one(gid, buf.curiosity_state[0, b])
                         seeded_envs.add(gid)
                     for t in range(T):
-                        r_val, r_ch = ep_nov.score_transition_one(
-                            gid,
-                            buf.curiosity_state[t, b],
-                            term_cs_buf[t, b],
-                            [float(al[t, b]) for al in alphas_f],
+                        chg_t = [bool(chg_masks_f[g_i][t, b] > 0.5) for g_i in range(len(cur_slices))]
+                        r_val, r_ch = ep_nov.score_advanced_one(
+                            gid, z_eff_buf[t, b], chg_t, [float(al[t, b]) for al in alphas_f],
                         )
                         buf.r_int[t, b] = r_val
                         for ci_g, rv_g in enumerate(r_ch):
                             r_ch_sum[ci_g] += rv_g
                         if done_arr[t, b]:
-                            ep_nov.reset_env(gid)
+                            ep_nov.reset_tracker_env(gid)
                             nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
-                            ep_nov.seed_one(gid, nxt_cs)
+                            ep_nov.seed_tracker_one(gid, nxt_cs)
                 denom_tb = max(T * B_TRAJ, 1)
                 rint_ch_means = [float(r_ch_sum[i] / denom_tb) for i in range(len(cur_slices))]
                 rint_proc_mean = float(sum(rint_ch_means[:-1]))
@@ -1734,7 +1760,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
             if factored_cur:
                 rnd_loss = rnd.update_predictors(
-                    torch.as_tensor(term_cs_buf, device=device),
+                    torch.as_tensor(z_eff_buf, device=device),
                     chg_masks_f,
                     update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
                 )
@@ -1798,10 +1824,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 if obs_version == "v414":
                     _acc_scene(sc_b, "cook_steps", float(np.sum(cs_b[:, 4] > 0.01)))
                     _acc_scene(sc_b, "done_pot_steps", float(np.sum((cs_b[:, 8] > 0.01) | (cs_b[:, 13] > 0.01))))
-                    _acc_scene(sc_b, "cpl_steps", float(np.sum(cs_b[:, 21] > 0.01)))
-                    _acc_scene(sc_b, "pl2_steps", float(np.sum((cs_b[:, 19] > 0.01) | (cs_b[:, 20] > 0.01))))
-                    _acc_scene(sc_b, "pl3_steps", float(np.sum(cs_b[:, 20] > 0.01)))
-                    _acc_scene(sc_b, "plat_steps", float(np.sum(np.any(cs_b[:, 32:46] > 0.01, axis=-1))))
+                    _acc_scene(sc_b, "cpl_steps", float(np.sum(cs_b[:, 25] > 0.01)))
+                    _acc_scene(sc_b, "pl2_steps", float(np.sum((cs_b[:, 23] > 0.01) | (cs_b[:, 24] > 0.01))))
+                    _acc_scene(sc_b, "pl3_steps", float(np.sum(cs_b[:, 24] > 0.01)))
+                    _acc_scene(sc_b, "plat_steps", float(np.sum(np.any(cs_b[:, 32:48] > 0.01, axis=-1))))
                 else:
                     _acc_scene(sc_b, "cook_steps", float(np.sum(cs_b[:, 32] > 0.01)))
                     _acc_scene(sc_b, "done_pot_steps", float(np.sum(cs_b[:, 35] > 0.01)))
@@ -2007,7 +2033,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             if obs_version == "v414":
                 chop_pct = 100.0 * float(np.mean(cs_flat[:, 1] > 0.01))
                 pot_pct = 100.0 * float(np.mean(cs_flat[:, 4] > 0.01))
-                plate_pct = 100.0 * float(np.mean(cs_flat[:, 16] > 0.01))
+                plate_pct = 100.0 * float(np.mean(cs_flat[:, 20] > 0.01))
             else:
                 chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
                 pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))

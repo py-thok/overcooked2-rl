@@ -24,8 +24,9 @@ import torch.nn as nn
 from oc2_rl.algo.curiosity import FactoredEpisodicNoveltyTracker, FactoredRNDModule
 from oc2_rl.real_native.async_env import async_traj_shm_layout
 from oc2_rl.real_native.native_env import _shm_layout
-from oc2_rl.real_native.native_model import NativeRealMAPPOAgent, ThermometerPairwiseKernel
+from oc2_rl.real_native.native_model import PAIR_EDGE_DIM, NativeRealMAPPOAgent, ThermometerPairwiseKernel
 from oc2_rl.real_native.native_obs import (
+    COOK_STEP_TO_IDX,
     D_ENT,
     D_ENT_V414,
     D_GLOB,
@@ -36,6 +37,7 @@ from oc2_rl.real_native.native_obs import (
     MAX_ENT,
     MAX_ING_SLOTS,
     NATIVE_CURIOSITY_DIM,
+    NUM_ENTITY_SKILLS,
     V414_CUR_PROC_DIM,
     V414_CUR_SLICES,
     V414_SLOT_OFFSET,
@@ -306,7 +308,8 @@ def test_v414_thermometer_pairwise_kernel_exact_multiset_semantics():
     kern = ThermometerPairwiseKernel(MAX_ENT)
     ent_t = torch.from_numpy(obs.entities).unsqueeze(0)
     em_t = torch.from_numpy(obs.entity_mask).unsqueeze(0)
-    E = kern(ent_t, em_t)[0].numpy()  # (96, 96, 18)
+    E = kern(ent_t, em_t)[0].numpy()  # (96, 96, 44)
+    assert E.shape == (MAX_ENT, MAX_ENT, PAIR_EDGE_DIM) and PAIR_EDGE_DIM == 44
 
     ord_rows = np.where(obs.entity_mask & (obs.entities[:, ENT_KIND_TO_IDX["order"]] > 0.5))[0]
     o_plain, o_carrot = int(ord_rows[0]), int(ord_rows[1])
@@ -635,3 +638,258 @@ def test_v414_async_and_sync_shm_layouts():
         intervals.sort()
         for i in range(len(intervals) - 1):
             assert intervals[i][1] <= intervals[i + 1][0], f"Overlap: {intervals[i][2]} vs {intervals[i + 1][2]}"
+
+
+def test_v414_cross_channel_kernel_binds_ingredient_to_required_cooker_under_s8():
+    """Flaw #1 Fix: ThermometerPairwiseKernel binds raw/chopped/mixed entities to required chop/stg1/stg2 cookers."""
+    li = {
+        "scene": "s_mixed_test",
+        "time_limit": 210,
+        "recipes": [
+            {
+                "name": "Pasta_Meat",
+                "tree": {
+                    "type": "CompositeOrderNode", "name": "Pasta_Meat",
+                    "children": [
+                        {"type": "CookedCompositeOrderNode", "cooking_step": "Pot", "progress": "Cooked",
+                         "children": [{"type": "IngredientOrderNode", "name": "Pasta"}]},
+                        {"type": "CookedCompositeOrderNode", "cooking_step": "FryingPan", "progress": "Cooked",
+                         "children": [{"type": "IngredientOrderNode", "name": "BurritoMeat"}]},
+                        {"type": "IngredientOrderNode", "name": "Tortilla"},
+                    ],
+                },
+            },
+            {
+                "name": "Pancake_Plain",
+                "tree": {
+                    "type": "CookedCompositeOrderNode", "cooking_step": "FryingPan", "progress": "Cooked",
+                    "children": [{
+                        "type": "MixedCompositeOrderNode", "cooking_step": "Mixer", "progress": "Mixed",
+                        "children": [
+                            {"type": "IngredientOrderNode", "name": "Flour"},
+                            {"type": "IngredientOrderNode", "name": "Egg"},
+                        ],
+                    }],
+                },
+            },
+            {
+                "name": "Cake_Plain",
+                "tree": {
+                    "type": "CookedCompositeOrderNode", "cooking_step": "OvenCakeTin", "progress": "Cooked",
+                    "children": [{
+                        "type": "MixedCompositeOrderNode", "cooking_step": "Mixer", "progress": "Mixed",
+                        "children": [
+                            {"type": "IngredientOrderNode", "name": "Flour"},
+                            {"type": "IngredientOrderNode", "name": "Egg"},
+                            {"type": "IngredientOrderNode", "name": "Honeycomb"},
+                        ],
+                    }],
+                },
+            },
+        ],
+    }
+    st = {
+        "round": {"time_remaining": 180.0, "score": 0, "deliveries": 0},
+        "players": [
+            {"id": 901, "pos": [0.0, 0.0, 0.0], "fwd": [0.0, 0.0, 1.0], "held": None},
+            {"id": 902, "pos": [2.0, 0.0, 0.0], "fwd": [0.0, 0.0, 1.0], "held": None},
+        ],
+        "orders": [
+            {"recipe": "Pasta_Meat", "remaining": 150.0, "lifetime": 185.0},
+            {"recipe": "Pancake_Plain", "remaining": 150.0, "lifetime": 185.0},
+            {"recipe": "Cake_Plain", "remaining": 150.0, "lifetime": 185.0},
+        ],
+        "stations": [
+            {"id": 101, "kind": "crate", "pos": [1.0, 0.0, 0.0], "spawns": "Pasta", "choppable": False, "p_int": 3, "p_wrk": 0, "p_thr": 0},
+            {"id": 102, "kind": "crate", "pos": [2.0, 0.0, 0.0], "spawns": "BurritoMeat", "choppable": True, "p_int": 3, "p_wrk": 0, "p_thr": 0},
+            {"id": 103, "kind": "crate", "pos": [3.0, 0.0, 0.0], "spawns": "Tortilla", "choppable": False, "p_int": 3, "p_wrk": 0, "p_thr": 0},
+        ],
+        "items": [
+            {
+                "id": 501, "name": "MixerBowl", "kind": "utensil", "pos": [4.0, 0.0, 0.0],
+                "mix_time": 12.0, "mix_progress": 12.0, "is_mixed": True,
+                "contents": [{"kind": "ingredient", "name": "Flour"}, {"kind": "ingredient", "name": "Egg"}],
+            },
+            {
+                "id": 502, "name": "MixerBowl", "kind": "utensil", "pos": [5.0, 0.0, 0.0],
+                "mix_time": 12.0, "mix_progress": 12.0, "is_mixed": True,
+                "contents": [
+                    {"kind": "ingredient", "name": "Flour"},
+                    {"kind": "ingredient", "name": "Egg"},
+                    {"kind": "ingredient", "name": "Honeycomb"},
+                ],
+            },
+        ],
+        "fires": [], "sinks": [], "platforms": [],
+    }
+    kern = ThermometerPairwiseKernel(MAX_ENT)
+    b0 = NativeObsBuilderV4(li, obs_version="v414", slot_perm=[0, 1, 2, 3, 4, 5, 6, 7])
+    obs0 = b0.build_pair(st, sym_id=0)[0]
+    E0 = kern(torch.from_numpy(obs0.entities).unsqueeze(0), torch.from_numpy(obs0.entity_mask).unsqueeze(0))[0].numpy()
+
+    ord_rows = np.where(obs0.entity_mask & (obs0.entities[:, ENT_KIND_TO_IDX["order"]] > 0.5))[0]
+    o_pasta, o_pancake, o_cake = int(ord_rows[0]), int(ord_rows[1]), int(ord_rows[2])
+    c_pasta = int(np.where(obs0.entity_ids == 101)[0][0])
+    c_meat = int(np.where(obs0.entity_ids == 102)[0][0])
+    c_tort = int(np.where(obs0.entity_ids == 103)[0][0])
+    m_pan = int(np.where(obs0.entity_ids == 501)[0][0])
+    m_cake = int(np.where(obs0.entity_ids == 502)[0][0])
+
+    # Cross-channel layout [18..30]: 18=need_chop, 19..24=need_stg1[Pot..Mixer], 25..30=need_stg2[Pot..Mixer]
+    assert E0[c_pasta, o_pasta, 18] == 0.0
+    assert abs(E0[c_pasta, o_pasta, 19 + COOK_STEP_TO_IDX["Pot"]] - 0.25) < 1e-6
+    assert E0[c_pasta, o_pasta, 19 + COOK_STEP_TO_IDX["FryingPan"]] == 0.0
+    assert abs(E0[c_meat, o_pasta, 18] - 0.25) < 1e-6
+    assert abs(E0[c_meat, o_pasta, 19 + COOK_STEP_TO_IDX["FryingPan"]] - 0.25) < 1e-6
+    assert E0[c_meat, o_pasta, 19 + COOK_STEP_TO_IDX["Pot"]] == 0.0
+    assert E0[c_tort, o_pasta, 0] > 0.0 and np.all(E0[c_tort, o_pasta, 18:31] == 0.0)
+    assert E0[m_pan, o_pancake, 19 + COOK_STEP_TO_IDX["Mixer"]] == 0.0
+    assert abs(E0[m_pan, o_pancake, 25 + COOK_STEP_TO_IDX["FryingPan"]] - 0.50) < 1e-6
+    assert E0[m_pan, o_pancake, 25 + COOK_STEP_TO_IDX["Oven"]] == 0.0
+    assert E0[m_cake, o_cake, 19 + COOK_STEP_TO_IDX["Mixer"]] == 0.0
+    assert abs(E0[m_cake, o_cake, 25 + COOK_STEP_TO_IDX["Oven"]] - 0.75) < 1e-6
+    assert E0[m_cake, o_cake, 25 + COOK_STEP_TO_IDX["FryingPan"]] == 0.0
+    assert np.allclose(E0[o_pasta, c_pasta, 31:44], E0[c_pasta, o_pasta, 18:31], atol=1e-6)
+
+    b1 = NativeObsBuilderV4(li, obs_version="v414", slot_perm=[5, 7, 1, 6, 0, 3, 2, 4])
+    obs1 = b1.build_pair(st, sym_id=0)[0]
+    E1 = kern(torch.from_numpy(obs1.entities).unsqueeze(0), torch.from_numpy(obs1.entity_mask).unsqueeze(0))[0].numpy()
+    assert np.allclose(E0, E1, atol=1e-6), f"Cross-channel kernel broke S_8 invariance! max={np.abs(E0 - E1).max()}"
+
+
+def test_v414_adversarial_zero_reward_hacks():
+    """Adversarial audit: overmix/burn drops, trash-bin cycling, lift/drop ping-pong, and single-island drops yield 0.0."""
+    li = _cake_level_info()
+    b = NativeObsBuilderV4(li, obs_version="v414")
+    tr = FactoredEpisodicNoveltyTracker(num_envs=1, slices=V414_CUR_SLICES, weights=(0.5, 1.0, 1.2, 1.0), monotonic=True)
+
+    st_empty = _rich_cake_state()
+    st_empty["players"][0]["held"] = None
+    st_empty["items"] = []
+    for s in st_empty["stations"]:
+        s["p_int"] = 3
+    z0 = b.build_pair(st_empty)[0].curiosity_state
+    tr.seed_one(0, z0)
+
+    st_mix2 = json.loads(json.dumps(st_empty))
+    st_mix2["items"] = [
+        {
+            "id": 701, "name": "utensil_mixer_01", "kind": "utensil", "pos": [1.0, 0.0, 4.0],
+            "host_id": 106, "host_kind": "mixing_station", "on_cooker": True, "p_int": 3,
+            "mix_time": 12.0, "mix_progress": 12.0, "is_mixed": True, "cook_time": 10.0, "cook_step": "OvenCakeTin",
+            "contents": [{"kind": "ingredient", "name": x} for x in ("Flour", "Egg", "Honeycomb")],
+        },
+        {
+            "id": 702, "name": "utensil_mixer_01", "kind": "utensil", "pos": [2.0, 0.0, 4.0],
+            "host_id": 106, "host_kind": "mixing_station", "on_cooker": True, "p_int": 3,
+            "mix_time": 12.0, "mix_progress": 3.0, "is_mixed": False, "cook_time": 10.0, "cook_step": "OvenCakeTin",
+            "contents": [{"kind": "ingredient", "name": "Flour"}],
+        },
+    ]
+    z_mix2 = b.build_pair(st_mix2)[0].curiosity_state
+    _, ch_m = tr.score_transition_one(0, z0, z_mix2, [1.0, 1.0, 1.0, 1.0])
+    assert ch_m[1] > 0.0 and z_mix2[16] == 0.0
+
+    # Attack A (OVERMIX / BURN DROP): Mixer 1 overmixes -> instantaneous counts drop -> monotonic r_int == 0.0!
+    st_overmix = json.loads(json.dumps(st_mix2))
+    st_overmix["items"][0]["mix_progress"] = 24.5
+    st_overmix["items"][0]["is_overmixed"] = True
+    z_over = b.build_pair(st_overmix)[0].curiosity_state
+    r_ov, ch_ov = tr.score_transition_one(0, z_mix2, z_over, [1.0, 1.0, 1.0, 1.0])
+    assert r_ov == 0.0 and all(x == 0.0 for x in ch_ov), f"Overmix burn-drop leaked curiosity: {ch_ov}"
+
+    # Attack B (LIFT OFF SOURCE STATION -> PING-PONG): fires ONCE > 0, then 0.0 forever!
+    st_lifted = json.loads(json.dumps(st_mix2))
+    st_lifted["items"][0]["is_held"] = True
+    st_lifted["items"][0]["host_kind"] = ""
+    st_lifted["items"][0]["on_cooker"] = False
+    st_lifted["players"][0]["held"] = st_lifted["items"][0]
+    z_lift = b.build_pair(st_lifted)[0].curiosity_state
+    assert z_lift[16] > 0.0
+    _, ch_l1 = tr.score_transition_one(0, z_mix2, z_lift, [1.0, 1.0, 1.0, 1.0])
+    assert ch_l1[1] > 0.0 and ch_l1[3] == 0.0, f"Single-island hold falsely fired topo or missed lift: {ch_l1}"
+    r_back, _ = tr.score_transition_one(0, z_lift, z_mix2, [1.0, 1.0, 1.0, 1.0])
+    r_l2, _ = tr.score_transition_one(0, z_mix2, z_lift, [1.0, 1.0, 1.0, 1.0])
+    assert r_back == 0.0 and r_l2 == 0.0, f"Lift/drop ping-pong leaked curiosity: {r_back}, {r_l2}"
+
+    # Attack C (TRASH BIN DUMP & RE-COOK): strictly 0.0!
+    z_bin = b.build_pair(st_empty)[0].curiosity_state
+    r_bin, _ = tr.score_transition_one(0, z_lift, z_bin, [1.0, 1.0, 1.0, 1.0])
+    r_redo, _ = tr.score_transition_one(0, z_bin, z_mix2, [1.0, 1.0, 1.0, 1.0])
+    assert r_bin == 0.0 and r_redo == 0.0, f"Trash-bin cycling leaked curiosity: {r_bin}, {r_redo}"
+
+    # Attack D (SINGLE-ISLAND HOLD & DROP PLATE + COOKER MODALITY DIVERSITY)
+    st_pl_held = json.loads(json.dumps(st_empty))
+    pl_obj = {
+        "id": 709, "name": "Plate", "kind": "plate", "pos": [1.0, 0.0, 1.0], "p_int": 3, "is_held": True,
+        "contents": [
+            {"kind": "CookedCompositeAssembledNode", "cooking_step": "Pot", "progress": "Cooked",
+             "children": [{"kind": "ingredient", "name": "Flour"}]},
+            {"kind": "CookedCompositeAssembledNode", "cooking_step": "FryingPan", "progress": "Cooked",
+             "children": [{"kind": "ingredient", "name": "Egg"}]},
+        ],
+    }
+    st_pl_held["items"] = [pl_obj]
+    st_pl_held["players"][0]["held"] = pl_obj
+    b.build_pair(st_pl_held)
+    st_pl_drop = json.loads(json.dumps(st_pl_held))
+    st_pl_drop["items"][0]["is_held"] = False
+    st_pl_drop["players"][0]["held"] = None
+    z_pd = b.build_pair(st_pl_drop)[0].curiosity_state
+    assert np.all(z_pd[38:42] == 0.0), f"Single-island hold->drop spuriously triggered _ever_transferred: {z_pd[38:42]}"
+    assert abs(z_pd[28] - (2.0 / 3.0)) < 1e-5, f"Expected max_plate_cook_mods=2/3, got {z_pd[28]}"
+
+    # Cooker modality diversity: 2x FryingPan < (Pot + FryingPan) on dims [17, 18]
+    b_pan = NativeObsBuilderV4(li, obs_version="v414")
+    st_2pan = json.loads(json.dumps(st_empty))
+    st_2pan["items"] = [
+        {"id": 801, "name": "Pan1", "kind": "utensil", "pos": [1.0, 0.0, 4.0], "on_cooker": True,
+         "cook_time": 10.0, "cook_progress": 10.0, "cook_step": "FryingPan", "is_cooked": True,
+         "contents": [{"kind": "ingredient", "name": "Egg"}]},
+        {"id": 802, "name": "Pan2", "kind": "utensil", "pos": [2.0, 0.0, 4.0], "on_cooker": True,
+         "cook_time": 10.0, "cook_progress": 10.0, "cook_step": "FryingPan", "is_cooked": True,
+         "contents": [{"kind": "ingredient", "name": "Carrot"}]},
+    ]
+    z_2pan = b_pan.build_pair(st_2pan)[0].curiosity_state
+    b_both = NativeObsBuilderV4(li, obs_version="v414")
+    st_both = json.loads(json.dumps(st_2pan))
+    st_both["items"][1]["cook_step"] = "Pot"
+    z_both = b_both.build_pair(st_both)[0].curiosity_state
+    assert z_both[17] > z_2pan[17] and z_both[18] > z_2pan[18]
+
+
+def test_v414_moving_platform_boarding_mask_and_monotonic_curiosity():
+    """Flaw #3 Fix: Station-less PilotMovement platforms emit clickable board action & monotonic boarding curiosity."""
+    li = _cake_level_info()
+    b = NativeObsBuilderV4(li, obs_version="v414")
+    st = _rich_cake_state()
+    st["players"][0]["held"] = None
+    st["items"] = []
+    st["platforms"] = [{
+        "id": 888, "name": "MovingSection", "is_rot": False,
+        "pos": [3.0, 0.0, 2.0], "board_pos": [3.0, 0.0, 2.0],
+        "init_pos": [3.0, 0.0, 2.0], "p_int": 1, "on_mask": 0,
+    }]
+    pair0 = b.build_pair(st, sym_id=0)
+    idx0 = int(np.where(pair0[0].entity_ids == 888)[0][0])
+    idx1 = int(np.where(pair0[1].entity_ids == 888)[0][0])
+    assert pair0[0].action_mask[idx0 * NUM_ENTITY_SKILLS + 0], "Chef 0 must have legal INTERACT to board docked platform!"
+    assert not pair0[1].action_mask[idx1 * NUM_ENTITY_SKILLS + 0], "Chef 1 must NOT be allowed to board unreachable platform!"
+    assert pair0[0].curiosity_state[46] == 0.0 and pair0[0].curiosity_state[47] == 0.0
+
+    st_on = json.loads(json.dumps(st))
+    st_on["platforms"][0]["on_mask"] = 1
+    st_on["platforms"][0]["p_int"] = 0
+    pair_on = b.build_pair(st_on, sym_id=0)
+    idx_on = int(np.where(pair_on[0].entity_ids == 888)[0][0])
+    assert not pair_on[0].action_mask[idx_on * NUM_ENTITY_SKILLS + 0], "Already-on-platform chef should not re-click board!"
+    assert pair_on[0].curiosity_state[46] == 1.0 and pair_on[0].curiosity_state[47] == 0.0
+
+    pair_off = b.build_pair(st, sym_id=0)
+    assert pair_off[0].curiosity_state[46] == 1.0
+
+    b2 = NativeObsBuilderV4(li, obs_version="v414")
+    st_mp5 = json.loads(json.dumps(st))
+    st_mp5["platforms"][0]["on_mask"] = 3
+    st_mp5["platforms"][0]["p_int"] = 0
+    assert np.all(b2.build_pair(st_mp5, sym_id=0)[0].curiosity_state[46:48] == 0.0)

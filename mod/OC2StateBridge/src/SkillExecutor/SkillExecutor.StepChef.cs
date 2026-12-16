@@ -284,6 +284,43 @@ namespace OC2StateBridge
                 return;
             }
 
+            if (t.Op == OP_INTERACT && StateExtractor.IsPilotPlatformId(t.TargetId))
+            {
+                // Pure-physics moving platform boarding (e.g. MovingPlatform2 station-less PilotMovement rafts):
+                // walk safely onto the nearest open interior floor spot on the platform and complete ("done")
+                // once standing solidly on the platform (curGid == TargetId & within 0.85m of safe boardPos).
+                int curPlatGid; Vector2 curPlatVel;
+                StateExtractor.GetChefFloorMotion(pgo, out curPlatGid, out curPlatVel);
+                Vector3 boardPos = StateExtractor.GetPilotPlatformBoardPos(t.TargetId, pPos, t.TargetObj);
+                t.TargetFallbackPos = boardPos;
+                Vector3 toPlat = boardPos - pPos;
+                toPlat.y = 0f;
+                float dPlat = toPlat.magnitude;
+                float dyPlat = Mathf.Abs(boardPos.y - pPos.y);
+                if (curPlatGid == t.TargetId && dPlat <= 0.85f && dyPlat <= 0.65f)
+                {
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                    t.Status = "done";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                    return;
+                }
+                if (dPlat <= 1.35f && dyPlat <= 0.65f)
+                {
+                    Vector3 pDir = dPlat > 1e-3f ? (toPlat / dPlat) : pgo.transform.forward;
+                    if (!IsSafeStepDirection(pPos, pDir, false, pgo))
+                    {
+                        StopStalled(idx, t);
+                        return;
+                    }
+                    InputInjector.ApplyWorldMove(idx, pDir.x * 0.75f, pDir.z * 0.75f, false, false, false);
+                    CheckStall(t, pPos, dt);
+                    return;
+                }
+                NavigateToward(idx, t, pgo, pc, boardPos, mate, dt, false, true);
+                return;
+            }
+
             Teleportal tpComp = t.TargetObj.GetComponent<Teleportal>();
             bool isPlayerPortal = (tpComp != null && t.TargetObj.GetComponent<TeleportalPlayerSender>() != null);
             bool isPortalTarget = (tpComp != null);

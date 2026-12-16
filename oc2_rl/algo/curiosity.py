@@ -337,12 +337,14 @@ class FactoredRNDModule(nn.Module):
 
 
 class FactoredEpisodicNoveltyTracker:
-    """Additively factored per-channel episodic kNN memory (zero Cartesian cross-subspace state resurrection).
+    """Additively factored, component-wise monotonic per-channel episodic kNN memory (v4.14).
 
-    Each channel `g` maintains an independent `_seen` hash set & kNN ring buffer over its own subspace
-    `z[s_g : e_g]`. Advancing channel `g'` (e.g. topology) NEVER alters channel `g`'s hash keys, so
-    previously exhausted states in `g` cannot be resurrected (total harvestable novelty <= sum |Z_g|
-    instead of prod |Z_g|).
+    Each channel `g` maintains an independent `_seen` hash set, kNN ring buffer, and (when `monotonic=True`)
+    an episode-monotonic component-wise high-water mark `hwm[g][e] = max_{tau <= t} z[tau, s_g:e_g]`:
+      1. Zero Cartesian cross-subspace state resurrection (advancing topology NEVER resurrects chopping/cooking).
+      2. Zero burn / overmix / trash-bin / drop-off state-drop resurrection: any action that only DECREASES
+         instantaneous progress leaves `hwm[g][e]` unchanged (`||z_mono - hwm|| == 0 -> r_int == 0.0`).
+      3. Strict linear upper bound on harvestable novelty per episode (`<= sum_d L_d` instead of `prod_d L_d`).
     """
 
     def __init__(
@@ -354,9 +356,12 @@ class FactoredEpisodicNoveltyTracker:
         k: int = 5,
         c: float = 0.05,
         revisit_tol: float = 1e-4,
+        monotonic: bool = True,
     ):
+        self.num_envs = int(num_envs)
         self.slices: Tuple[Tuple[int, int], ...] = tuple((int(s), int(e)) for s, e in slices)
         self.weights: Tuple[float, ...] = tuple(float(w) for w in weights)
+        self.monotonic = bool(monotonic)
         assert len(self.slices) == len(self.weights) and len(self.slices) >= 1
         self.trackers = [
             EpisodicNoveltyTracker(
@@ -364,22 +369,99 @@ class FactoredEpisodicNoveltyTracker:
             )
             for s, e in self.slices
         ]
+        self._hwm: List[np.ndarray] = [
+            np.zeros((num_envs, e - s), dtype=np.float32) for (s, e) in self.slices
+        ]
+
+    def reset_hwm_env(self, env_idx: int) -> None:
+        e = int(env_idx)
+        for g in range(len(self.slices)):
+            self._hwm[g][e].fill(0.0)
+
+    def reset_tracker_env(self, env_idx: int) -> None:
+        e = int(env_idx)
+        for tr in self.trackers:
+            tr.reset_env(e)
 
     def reset_env(self, env_idx: int) -> None:
-        for tr in self.trackers:
-            tr.reset_env(env_idx)
+        self.reset_hwm_env(env_idx)
+        self.reset_tracker_env(env_idx)
 
     def reset_all(self) -> None:
-        for tr in self.trackers:
+        for g, tr in enumerate(self.trackers):
             tr.reset_all()
+            self._hwm[g].fill(0.0)
+
+    def seed_hwm_one(self, env_idx: int, z: np.ndarray) -> None:
+        e = int(env_idx)
+        zf = np.asarray(z, dtype=np.float32)
+        for g, (s, end) in enumerate(self.slices):
+            self._hwm[g][e] = zf[s:end]
+
+    def seed_tracker_one(self, env_idx: int, z: np.ndarray) -> None:
+        e = int(env_idx)
+        zf = np.asarray(z, dtype=np.float32)
+        for (s, end), tr in zip(self.slices, self.trackers):
+            tr.score_and_add_one(e, zf[s:end])
 
     def seed_one(self, env_idx: int, z: np.ndarray) -> None:
-        for (s, e), tr in zip(self.slices, self.trackers):
-            tr.score_and_add_one(env_idx, z[s:e])
+        self.seed_hwm_one(env_idx, z)
+        self.seed_tracker_one(env_idx, z)
 
     def seed_batch(self, z_batch: np.ndarray) -> None:
-        for (s, e), tr in zip(self.slices, self.trackers):
-            tr.score_and_add(z_batch[:, s:e])
+        for e in range(z_batch.shape[0]):
+            self.seed_one(e, z_batch[e])
+
+    def advance_one(
+        self,
+        env_idx: int,
+        z_before: np.ndarray,
+        z_after: np.ndarray,
+        delta_tol: float = 1e-3,
+    ) -> Tuple[np.ndarray, List[bool]]:
+        """Advance episode high-water marks (if monotonic) and return `(z_eff, changed_per_channel)`.
+
+        `z_eff` is guaranteed non-decreasing per coordinate when `monotonic=True`, so both RND modulation
+        and episodic kNN operate strictly on the reward-hack-proof monotone envelope.
+        """
+        e = int(env_idx)
+        zb = np.asarray(z_before, dtype=np.float32)
+        za = np.asarray(z_after, dtype=np.float32)
+        z_eff = za.copy()
+        changed: List[bool] = []
+        for g, (s, end) in enumerate(self.slices):
+            sub_a = za[s:end]
+            if self.monotonic:
+                prev = self._hwm[g][e]
+                nxt = np.maximum(prev, sub_a)
+                z_eff[s:end] = nxt
+                chg = float(np.linalg.norm(nxt - prev)) > delta_tol
+                if chg:
+                    self._hwm[g][e] = nxt
+                changed.append(chg)
+            else:
+                changed.append(float(np.linalg.norm(sub_a - zb[s:end])) > delta_tol)
+        return z_eff, changed
+
+    def score_advanced_one(
+        self,
+        env_idx: int,
+        z_eff: np.ndarray,
+        changed: Sequence[bool],
+        alphas: Sequence[float],
+    ) -> Tuple[float, List[float]]:
+        """Score an already-advanced transition using pre-computed RND modulators `alphas`."""
+        e = int(env_idx)
+        per_ch: List[float] = []
+        tot = 0.0
+        for (s, end), w, tr, chg, al in zip(self.slices, self.weights, self.trackers, changed, alphas):
+            if chg:
+                r_g = w * tr.score_and_add_one(e, z_eff[s:end]) * float(al)
+            else:
+                r_g = 0.0
+            per_ch.append(float(r_g))
+            tot += r_g
+        return float(np.clip(tot, 0.0, 5.0)), per_ch
 
     def score_transition_one(
         self,
@@ -389,16 +471,6 @@ class FactoredEpisodicNoveltyTracker:
         alphas: Sequence[float],
         delta_tol: float = 1e-3,
     ) -> Tuple[float, List[float]]:
-        """Score one transition across all additive channels; returns `(r_int_clipped, per_channel_rewards)`."""
-        per_ch: List[float] = []
-        tot = 0.0
-        for (s, e), w, tr, al in zip(self.slices, self.weights, self.trackers, alphas):
-            zb = z_before[s:e]
-            za = z_after[s:e]
-            if float(np.linalg.norm(za - zb)) > delta_tol:
-                r_g = w * tr.score_and_add_one(env_idx, za) * float(al)
-            else:
-                r_g = 0.0
-            per_ch.append(float(r_g))
-            tot += r_g
-        return float(np.clip(tot, 0.0, 5.0)), per_ch
+        """Advance & score one transition across all additive channels; returns `(r_int_clipped, per_channel_rewards)`."""
+        z_eff, changed = self.advance_one(env_idx, z_before, z_after, delta_tol=delta_tol)
+        return self.score_advanced_one(env_idx, z_eff, changed, alphas)

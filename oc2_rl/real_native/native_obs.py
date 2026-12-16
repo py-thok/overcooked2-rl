@@ -81,10 +81,10 @@ V414_SLOT_STG1_OFF = 88
 V414_SLOT_STG2_OFF = 136
 V414_SLOT_DIM = 8 + 8 + 8 * NUM_COOK_STEPS * 2  # 112
 D_ENT_V414 = D_ENT + V414_SLOT_DIM              # 184
-V414_CUR_CHOP_SLICE = (0, 4)    # Channel 0: bounded chopping subspace (<=12 states, zero resurrection)
-V414_CUR_COOK_SLICE = (4, 16)   # Channel 1: stage-1 mixing & stage-2 cooking subspace (S_K-invariant)
-V414_CUR_PLATE_SLICE = (16, 28) # Channel 2: plating, washing & deliveries subspace (S_K-invariant)
-V414_CUR_TOPO_SLICE = (32, 48)  # Channel 3: strictly monotonic physical topology subspace
+V414_CUR_CHOP_SLICE = (0, 4)     # Channel 0: bounded chopping subspace (<=12 monotonic steps)
+V414_CUR_COOK_SLICE = (4, 20)    # Channel 1: mixing/cooking + detached-done + distinct cooker modalities (S_K-inv)
+V414_CUR_PLATE_SLICE = (20, 32)  # Channel 2: plating + plated cooker modalities + washing + deliveries (S_K-inv)
+V414_CUR_TOPO_SLICE = (32, 48)   # Channel 3: strictly monotonic physical topology & platform boarding subspace
 V414_CUR_SLICES = (V414_CUR_CHOP_SLICE, V414_CUR_COOK_SLICE, V414_CUR_PLATE_SLICE, V414_CUR_TOPO_SLICE)
 V414_CUR_PROC_DIM = 32          # Legacy boundary: proc [0..32) vs topo [32..48)
 V414_CUR_TOPO_DIM = 16
@@ -448,12 +448,16 @@ class NativeObsBuilderV4:
         self.reset_episode_state()
 
     def reset_episode_state(self) -> None:
-        """Reset monotonic per-episode physical topology trackers (used in v4.14 Channel-1 curiosity)."""
+        """Reset monotonic per-episode physical topology & cooker-modality trackers (v4.14 curiosity)."""
         self._ever_on_dyn = np.zeros(4, dtype=np.float32)
         self._ever_transferred = np.zeros(4, dtype=np.float32)
         self._ever_dyn_moved = np.zeros(4, dtype=np.float32)
+        self._ever_boarded_platform = np.zeros(2, dtype=np.float32)
+        self._init_on_plat_mask: Optional[int] = None
         self._item_init_reach: Dict[Tuple[int, int], int] = {}
         self._item_dyn_origin: Dict[Tuple[int, int], Tuple[float, float, float]] = {}
+        self._ever_cooker_mod_active: set[str] = set()
+        self._ever_cooker_mod_done: set[str] = set()
 
     def _parse_fallback_stations(self, stations_json: Dict[str, Any], raw_ings: set[str]) -> None:
         """Offline fallback when building observations from exported static data/levels/* JSONs in tests."""
@@ -859,6 +863,22 @@ class NativeObsBuilderV4:
         players = state.get("players") or []
         held_id_0 = int((players[0].get("held") or {}).get("id") or 0) if len(players) > 0 else 0
         held_id_1 = int((players[1].get("held") or {}).get("id") or 0) if len(players) > 1 else 0
+        # Exact physical same-island detector: if ANY station is simultaneously reachable by both chefs,
+        # holding & dropping an item on that shared island is NOT a cross-island transfer!
+        same_island_now = any(
+            ("p_int" in s) and ((int(s.get("p_int") or 0) & 3) == 3)
+            for s in stations
+        )
+        # Track monotonic boarding of PilotMovement / PilotRotation platforms for chefs that started OFF them
+        on_plat_mask = 0
+        for pl_obj in platforms:
+            on_plat_mask |= int(pl_obj.get("on_mask", 0) or 0)
+        if self._init_on_plat_mask is None:
+            self._init_on_plat_mask = on_plat_mask
+        for ci_p in range(2):
+            bit_p = 1 << ci_p
+            if (on_plat_mask & bit_p) and not (self._init_on_plat_mask & bit_p):
+                self._ever_boarded_platform[ci_p] = 1.0
 
         items = state.get("items") or []
         n_raw_on_board = 0
@@ -878,10 +898,12 @@ class NativeObsBuilderV4:
         n_cooked_done_ut = 0
         n_stg2_cooked_done_ut = 0
         max_cooked_dist = 0
+        n_done_off_source_ut = 0
 
         n_plated_ings = 0
         n_plated_dist_sum = 0
         max_plate_dist = 0
+        max_plate_cook_mods = 0
         n_plates_1 = 0
         n_plates_2 = 0
         n_plates_3p = 0
@@ -891,10 +913,8 @@ class NativeObsBuilderV4:
         def _update_topo(it_obj: Dict[str, Any], iid_v: int, levels: Tuple[int, ...]) -> None:
             if not levels:
                 return
-            if iid_v != 0 and iid_v == held_id_0:
-                rmask = 1
-            elif iid_v != 0 and iid_v == held_id_1:
-                rmask = 2
+            if iid_v != 0 and (iid_v == held_id_0 or iid_v == held_id_1):
+                rmask = 3 if same_island_now else (1 if iid_v == held_id_0 else 2)
             elif "p_int" in it_obj:
                 rmask = int(it_obj["p_int"]) & 3
             else:
@@ -953,12 +973,18 @@ class NativeObsBuilderV4:
                 elif nc >= 3:
                     n_plates_3p += 1
                 has_ck_or_mx = False
-                for _, ic, im, _, _ in clean_c:
+                plate_mods: set[str] = set()
+                for _, ic, im, _, dsteps in clean_c:
                     if ic or im:
                         n_plated_cooked_ings += 1
                         has_ck_or_mx = True
                     if ic and im:
                         n_plated_stg2_ings += 1
+                    for ds in dsteps:
+                        if ds in COOK_STEP_TO_IDX:
+                            plate_mods.add(ds)
+                if len(plate_mods) > max_plate_cook_mods:
+                    max_plate_cook_mods = len(plate_mods)
                 if nc > 0:
                     _update_topo(it, iid, (2, 3) if has_ck_or_mx else (2,))
             elif is_utensil:
@@ -981,6 +1007,7 @@ class NativeObsBuilderV4:
                 )
                 if not is_burnt:
                     on_cooker = self._is_item_on_cooker(it, cooker_xyz)
+                    is_held_any = bool(it.get("is_held")) or (iid != 0 and (iid == held_id_0 or iid == held_id_1))
                     is_cooked_done = bool(it.get("is_cooked")) or c_cooked
                     is_mixed_done = bool(it.get("is_mixed")) or c_mixed
                     is_done_any = is_cooked_done or is_mixed_done
@@ -990,12 +1017,17 @@ class NativeObsBuilderV4:
                     n_ing_ut = len(clean_ut_items) if clean_ut_items else len(cnts)
                     n_dist_ut = len({x[0] for x in clean_ut_items}) if clean_ut_items else (1 if cnts else 0)
                     is_stg2_pour_container = ("cook_time" in it) and ("mix_time" not in it)
+                    hk_str = str(it.get("host_kind") or "")
                     # Dual-handler utensils (e.g. utensil_mixer_01 on s_balloon_6_4 has BOTH mix_time & cook_time=OvenCakeTin!)
                     # transition to stage 2 when placed onto a non-mixing cooker station (host_kind != "mixing_station").
                     if "host_kind" in it:
-                        on_non_mixer_cooker = on_cooker and (str(it.get("host_kind") or "") != "mixing_station")
+                        on_mixing_st = on_cooker and (hk_str == "mixing_station")
+                        on_non_mixer_cooker = on_cooker and (hk_str != "mixing_station")
                     else:
+                        on_mixing_st = on_cooker and ("mix_time" in it) and (cp <= 0.01)
                         on_non_mixer_cooker = on_cooker and (is_stg2_pour_container or (cp > 0.01))
+                    raw_ut_cs = it.get("cook_step") or it.get("cook_station_type")
+                    ut_cs = canonical_cook_step(str(raw_ut_cs)) if raw_ut_cs else ""
                     if active_cook and n_ing_ut > 0:
                         n_in_pots_active += n_ing_ut
                         n_ut_dist_sum += n_dist_ut
@@ -1005,18 +1037,32 @@ class NativeObsBuilderV4:
                             n_pots_multi += 1
                         cook_prog_sum += math.floor(min(max(cp, 0.0) / ct, 1.0) * 4.0) * 0.25
                         mix_prog_sum += math.floor(min(max(mp, 0.0) / mt, 1.0) * 4.0) * 0.25
+                        # Track distinct physical cooker modalities activated / completed (order-free, S_K-invariant!)
+                        if ("mix_time" in it) and (mp > 0.01 or is_mixed_done or on_mixing_st):
+                            self._ever_cooker_mod_active.add("Mixer")
+                        if ut_cs in COOK_STEP_TO_IDX and ut_cs != "Mixer" and (cp > 0.01 or is_cooked_done or on_non_mixer_cooker):
+                            self._ever_cooker_mod_active.add(ut_cs)
                         if is_mixed_done:
                             n_mixed_done_ut += 1
+                            self._ever_cooker_mod_done.add("Mixer")
                         if c_mixed and is_stg2_pour_container:
                             n_mixed_in_stg2_ut += 1
                         if is_mixed_done and ("cook_time" in it) and on_non_mixer_cooker:
                             n_mixed_on_stg2_cooker += 1
                         if is_cooked_done:
                             n_cooked_done_ut += 1
+                            if ut_cs in COOK_STEP_TO_IDX and ut_cs != "Mixer":
+                                self._ever_cooker_mod_done.add(ut_cs)
                             if n_dist_ut > max_cooked_dist:
                                 max_cooked_dist = n_dist_ut
                             if is_mixed_done:
                                 n_stg2_cooked_done_ut += 1
+                        # Generic detached-from-source-station indicator (prevents 12s overmix / burn trap!):
+                        # Fires when a finished non-burnt utensil is lifted/removed from its active source station.
+                        if (is_mixed_done and (not is_cooked_done) and (is_held_any or not on_mixing_st)) or (
+                            is_cooked_done and (is_held_any or not on_cooker)
+                        ):
+                            n_done_off_source_ut += 1
                     if is_done_any and n_ing_ut > 0:
                         _update_topo(it, iid, (1,))
             else:
@@ -1060,6 +1106,7 @@ class NativeObsBuilderV4:
         v[1] = min(work_prog_sum / 2.0, 1.0)
         v[2] = min(n_chopped_total / 2.0, 1.0)
         v[3] = min(len(chopped_distinct) / 2.0, 1.0)
+        # Channel 1 [4..19]: S_K-invariant mixing/cooking + detached-done + distinct cooker modalities
         v[4] = min(n_in_pots_active / 6.0, 2.0)
         v[5] = min(max_ut_dist / 4.0, 2.0)
         v[6] = min(n_ut_dist_sum / 6.0, 2.0)
@@ -1072,19 +1119,25 @@ class NativeObsBuilderV4:
         v[13] = min(n_cooked_done_ut / 4.0, 2.0)
         v[14] = min(n_stg2_cooked_done_ut / 4.0, 2.0)
         v[15] = min(max_cooked_dist / 4.0, 2.0)
-        v[16] = min(n_plated_ings / 8.0, 2.5)
-        v[17] = min(n_plated_dist_sum / 8.0, 2.5)
-        v[18] = min(n_plates_1 / 4.0, 2.0)
-        v[19] = min(n_plates_2 / 4.0, 2.0)
-        v[20] = min(n_plates_3p / 4.0, 2.0)
-        v[21] = min(n_plated_cooked_ings / 4.0, 2.0)
-        v[22] = min(n_plated_stg2_ings / 4.0, 2.0)
-        v[23] = min(max_plate_dist / 4.0, 2.0)
-        v[24] = min(sink_dirty / 6.0, 2.0)
-        v[25] = min(sink_clean_prog / 2.0, 2.0)
-        v[26] = min(float(rnd.get("deliveries", 0) or 0) / 10.0, 3.0)
+        v[16] = min(n_done_off_source_ut / 4.0, 2.0)
+        v[17] = min(len(self._ever_cooker_mod_active) / 4.0, 1.5)
+        v[18] = min(len(self._ever_cooker_mod_done) / 4.0, 1.5)
+        v[19] = 0.0
+        # Channel 2 [20..31]: S_K-invariant plating, plated cooker modalities, washing & deliveries
+        v[20] = min(n_plated_ings / 8.0, 2.5)
+        v[21] = min(n_plated_dist_sum / 8.0, 2.5)
+        v[22] = min(n_plates_1 / 4.0, 2.0)
+        v[23] = min(n_plates_2 / 4.0, 2.0)
+        v[24] = min(n_plates_3p / 4.0, 2.0)
+        v[25] = min(n_plated_cooked_ings / 4.0, 2.0)
+        v[26] = min(n_plated_stg2_ings / 4.0, 2.0)
+        v[27] = min(max_plate_dist / 4.0, 2.0)
+        v[28] = min(max_plate_cook_mods / 3.0, 2.0)
+        v[29] = min(sink_dirty / 6.0, 2.0)
+        v[30] = min(sink_clean_prog / 2.0, 2.0)
+        v[31] = min(float(rnd.get("deliveries", 0) or 0) / 10.0, 3.0)
 
-        # Channel 1 [32..47]: strictly monotonic physical topology subspace
+        # Channel 3 [32..47]: strictly monotonic physical topology & platform-boarding subspace
         erc = state.get("ever_reach_core")
         if isinstance(erc, (list, tuple)) and len(erc) >= 2:
             v[32] = min(float(erc[0] or 0.0) / 20.0, 2.0)
@@ -1092,6 +1145,7 @@ class NativeObsBuilderV4:
         v[34:38] = self._ever_on_dyn
         v[38:42] = self._ever_transferred
         v[42:46] = self._ever_dyn_moved
+        v[46:48] = self._ever_boarded_platform
         return v
 
     @staticmethod
@@ -1525,24 +1579,31 @@ class NativeObsBuilderV4:
         # TIER 1A: Live Moving Platforms (`PilotMovement` / `PilotRotation`)
         # =====================================================================
         for pl in platforms:
-            pos = pl.get("pos")
-            if not pos or len(pos) < 3:
+            bpos = pl.get("board_pos") or pl.get("pos")
+            pos = pl.get("pos") or bpos
+            if not bpos or len(bpos) < 3 or not pos or len(pos) < 3:
                 continue
-            i = add_tok(0)  # Pure observation token (not directly clickable; piloted via Terminal + RAW_MOVE!)
+            pid_pl = int(pl.get("id") or 0)
+            has_pl_mask = ("p_int" in pl) and (pid_pl != 0)
+            i = add_tok(pid_pl if has_pl_mask else 0)
             if i < 0:
                 break
             ent[i, ENT_KIND_TO_IDX["platform"]] = 1.0
-            px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+            px, py, pz = float(bpos[0]), float(bpos[1]), float(bpos[2])
             rx, rz = apply_d4_vec(px - sx, pz - sz, sym_id)
             ent[i, 16] = _clip(rx / SCALE, -2.5, 2.5)
             ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
             ent[i, 18] = _clip((py - sy) / 3.0, -1.5, 1.5)
             ent[i, 19] = min(math.hypot(rx, rz) / SCALE, 3.0)
             ipos = pl.get("init_pos") or pos
-            dvx, dvz = apply_d4_vec(px - float(ipos[0]), pz - float(ipos[2]), sym_id)
+            dvx, dvz = apply_d4_vec(float(pos[0]) - float(ipos[0]), float(pos[2]) - float(ipos[2]), sym_id)
             ent[i, 20] = _clip(dvx / 5.0, -2.0, 2.0)
             ent[i, 21] = _clip(dvz / 5.0, -2.0, 2.0)
             ent[i, 62] = 1.0 if pl.get("is_rot") else 0.0
+            if has_pl_mask:
+                can_board = bool(int(pl["p_int"]) & (1 << self_idx))
+                ent[i, 63] = 1.0 if can_board else 0.0
+                set_skill_mask(i, can_interact=can_board, can_work=False, can_throw=False)
 
         # Split stations into Core Functional (Tier 1B) vs Empty Plain Counters & Empty Conveyors (Tier 3)
         core_st: List[Dict[str, Any]] = []

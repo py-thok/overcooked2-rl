@@ -201,15 +201,24 @@ class PreLNTransformerBlock(nn.Module):
         return x
 
 
-PAIR_EDGE_DIM = 18
+PAIR_EDGE_DIM = 44  # 18 same-channel multiset metrics + 13 fwd (i->j) + 13 rev (j->i) cross-channel processing bindings
 
 
 class ThermometerPairwiseKernel(nn.Module):
-    """Parameter-free, strictly (S_K x S_N x D4)-invariant pairwise multiset metric kernel (v4.14).
+    """Parameter-free, strictly (S_K x S_N x D4)-invariant pairwise multiset + processing metric kernel (v4.14).
 
     Applies thermometer lifting T(u)_{k,r} = I[u_k >= r] (r=1..3) to the lossless per-slot tensor
-    `entities[..., 72:184]` and computes exact intersection, directed excess, directed deficit, and
-    set-inclusion/equality indicators for ALL entity pairs (i, j) with i != j via 4 batched GEMMs.
+    `entities[..., 72:184]` and computes:
+      - [0..17]: exact same-channel intersection, directed excess, directed deficit, subset & match indicators
+                 for `(qty, chop, stg1, stg2)` across all entity pairs `(i, j)` with `i != j`.
+      - [18..30]: directed cross-channel remaining-processing contractions `(i -> j)` summed over slot k:
+                    * `need_chop[i,j]    = sum_k I[qty_{i,k}>=1] (1 - chop_{i,k}) chop_{j,k}`          (1 dim)
+                    * `need_stg1[i,j,c]  = sum_k I[qty_{i,k}>=1] (1 - stg1_{i,k,c}) stg1_{j,k,c}`      (6 dims)
+                    * `need_stg2[i,j,c]  = sum_k I[qty_{i,k}>=1] (1 - stg2_{i,k,c}) stg2_{j,k,c}`      (6 dims)
+                  so any raw/chopped ingredient or stage-1 mixed batter directly reads which cooker modality
+                  `c in {Pot, FryingPan, Oven, DeepFatFryer, Steamer, Mixer}` entity `j` (e.g. an order) requires
+                  for its specific ingredients — with ZERO human domain priors and exact S_K invariance.
+      - [31..43]: symmetric reverse contractions `(j -> i)` via zero-cost transpose.
     """
 
     def __init__(self, max_ent: int = MAX_ENT):
@@ -219,11 +228,12 @@ class ThermometerPairwiseKernel(nn.Module):
         self.register_buffer("not_self", not_self.unsqueeze(0))  # (1, K, K)
 
     def forward(self, entities: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
-        """Return strictly S_K-invariant pairwise edge features E of shape (N, K, K, 18) in fp32."""
+        """Return strictly S_K-invariant pairwise edge features E of shape (N, K, K, 44) in fp32."""
         N, K, _ = entities.shape
         vf = valid_mask.unsqueeze(-1).float()  # (N, K, 1)
 
         qty = entities[..., V414_SLOT_QTY_OFF : V414_SLOT_QTY_OFF + MAX_ING_SLOTS].float()
+        b_qty1 = (qty >= 0.5).float() * vf  # (N, K, 8)
         t_qty = (qty.unsqueeze(-1) >= self.qty_thresh).float().reshape(N, K, MAX_ING_SLOTS * 3) * vf
         b_chop = (entities[..., V414_SLOT_CHOP_OFF : V414_SLOT_CHOP_OFF + MAX_ING_SLOTS].float() > 0.5).float() * vf
         b_stg1 = (entities[..., V414_SLOT_STG1_OFF : V414_SLOT_STG1_OFF + MAX_ING_SLOTS * NUM_COOK_STEPS].float() > 0.5).float() * vf
@@ -259,13 +269,34 @@ class ThermometerPairwiseKernel(nn.Module):
         full_match = ((tot_exc < 0.5) & (tot_def < 0.5)).float() * pair_gate
         feats.append(full_subset)
         feats.append(full_match)
-        return torch.stack(feats, dim=-1)  # (N, K, K, 18)
+        same_ch = torch.stack(feats, dim=-1)  # (N, K, K, 18)
+
+        # Cross-channel S_K-invariant remaining-processing contractions (i -> j) and transpose (j -> i)
+        pg_u = pair_gate.unsqueeze(-1)
+        u_chop = b_qty1 * (1.0 - b_chop)  # (N, K, 8)
+        need_chop_f = (torch.bmm(u_chop, b_chop.transpose(1, 2)) * 0.25).clamp(0.0, 2.0) * pair_gate  # (N, K, K)
+
+        b_stg1_3d = b_stg1.view(N, K, MAX_ING_SLOTS, NUM_COOK_STEPS)
+        b_stg2_3d = b_stg2.view(N, K, MAX_ING_SLOTS, NUM_COOK_STEPS)
+        q1_4d = b_qty1.unsqueeze(-1)  # (N, K, 8, 1)
+        u_stg1 = (q1_4d * (1.0 - b_stg1_3d)).permute(0, 3, 1, 2)  # (N, 6, K, 8)
+        u_stg2 = (q1_4d * (1.0 - b_stg2_3d)).permute(0, 3, 1, 2)  # (N, 6, K, 8)
+        need_stg1_f = (
+            torch.matmul(u_stg1, b_stg1_3d.permute(0, 3, 2, 1)).permute(0, 2, 3, 1) * 0.25
+        ).clamp(0.0, 2.0) * pg_u  # (N, K, K, 6)
+        need_stg2_f = (
+            torch.matmul(u_stg2, b_stg2_3d.permute(0, 3, 2, 1)).permute(0, 2, 3, 1) * 0.25
+        ).clamp(0.0, 2.0) * pg_u  # (N, K, K, 6)
+
+        fwd_cross = torch.cat([need_chop_f.unsqueeze(-1), need_stg1_f, need_stg2_f], dim=-1)  # (N, K, K, 13)
+        rev_cross = fwd_cross.transpose(1, 2)  # (N, K, K, 13)
+        return torch.cat([same_ch, fwd_cross, rev_cross], dim=-1)  # (N, K, K, 44)
 
 
 class RelationalPairModule(nn.Module):
     """Strictly S_K-invariant relational edge-value readout + bounded Transformer attention bias (zero Dropout)."""
 
-    def __init__(self, d_model: int, n_heads: int, n_layers: int = 4, rel_heads: int = 4, d_edge: int = 16):
+    def __init__(self, d_model: int, n_heads: int, n_layers: int = 4, rel_heads: int = 4, d_edge: int = 24):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
@@ -508,7 +539,7 @@ class NativeV4IndependentDualCritic(nn.Module):
             nn.GELU(),
         )
         self.pair_kernel = ThermometerPairwiseKernel(MAX_ENT) if self.sk_equivariant else None
-        self.pair_rel = RelationalPairModule(d_model, n_heads, n_layers=n_layers, rel_heads=4, d_edge=16) if self.sk_equivariant else None
+        self.pair_rel = RelationalPairModule(d_model, n_heads, n_layers=n_layers, rel_heads=4, d_edge=24) if self.sk_equivariant else None
         self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads, n_layers=n_layers) for _ in range(n_layers)])
         self.final_ln = nn.LayerNorm(d_model)
         self.pool1 = nn.Linear(d_model, 1)

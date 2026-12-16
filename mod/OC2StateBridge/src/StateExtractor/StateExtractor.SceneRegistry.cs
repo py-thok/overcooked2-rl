@@ -71,6 +71,7 @@ namespace OC2StateBridge
             public bool IsRotation;
             public Vector3 InitPos;
             public float InitRotY;
+            public Collider[] FloorCols;
         }
         private static readonly System.Collections.Generic.List<CachedStationInfo> _v4Stations = new System.Collections.Generic.List<CachedStationInfo>(128);
         private static readonly System.Collections.Generic.Dictionary<int, Vector3> _v4StationInitPos = new System.Collections.Generic.Dictionary<int, Vector3>(128);
@@ -347,6 +348,77 @@ namespace OC2StateBridge
             {
                 Bounds b = c.bounds;
                 return new Vector3(b.center.x, b.max.y, b.center.z);
+            }
+            return fallbackGo != null ? fallbackGo.transform.position : Vector3.zero;
+        }
+
+        private static bool TryComputePlatformBoardPoint(CachedPlatformInfo pi, Vector3 refPos, out Vector3 boardPos)
+        {
+            boardPos = pi.Go != null ? pi.Go.transform.position : Vector3.zero;
+            if (pi.Go == null || !pi.Go.activeInHierarchy) return false;
+            int lm, om;
+            GetPhysicsMasks(out lm, out om);
+            bool found = false;
+            float bestScore = 1e9f;
+            Collider[] cols = pi.FloorCols;
+            if (cols != null && cols.Length > 0)
+            {
+                for (int ci = 0; ci < cols.Length; ci++)
+                {
+                    Collider fc = cols[ci];
+                    if (fc == null || !fc.enabled || fc.isTrigger || fc.gameObject == null || !fc.gameObject.activeInHierarchy) continue;
+                    Bounds b = fc.bounds;
+                    if (b.size.x < 0.45f || b.size.z < 0.45f) continue;
+                    float dx = Mathf.Min(0.30f * b.size.x, Mathf.Max(0f, b.size.x * 0.5f - 0.45f));
+                    float dz = Mathf.Min(0.30f * b.size.z, Mathf.Max(0f, b.size.z * 0.5f - 0.45f));
+                    float topY = b.max.y;
+                    // Sample slab center + 4 safely inset interior points (zero edge-lip boarding!)
+                    for (int s = 0; s < 5; s++)
+                    {
+                        float ox = (s == 1 || s == 3) ? dx : ((s == 2 || s == 4) ? -dx : 0f);
+                        float oz = (s == 1 || s == 2) ? dz : ((s == 3 || s == 4) ? -dz : 0f);
+                        Vector3 cand = new Vector3(b.center.x + ox, topY, b.center.z + oz);
+                        float fy;
+                        if (!TryGetFloorY(cand, topY + 0.50f, lm, out fy)) continue;
+                        if (Mathf.Abs(fy - topY) > 0.65f) continue;
+                        if (HasSolidObstacleAtPublic(cand, fy, om)) continue;
+                        Vector3 exactPt = new Vector3(cand.x, fy, cand.z);
+                        // Slight preference for slab center (s==0) so chefs stand securely inside the raft
+                        float d2 = (exactPt.x - refPos.x) * (exactPt.x - refPos.x) + (exactPt.z - refPos.z) * (exactPt.z - refPos.z);
+                        float score = d2 + (s == 0 ? 0f : 0.25f);
+                        if (score < bestScore)
+                        {
+                            bestScore = score;
+                            boardPos = exactPt;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            if (!found)
+            {
+                float fy0;
+                Vector3 p0 = pi.Go.transform.position;
+                if (TryGetFloorY(p0, p0.y + 0.80f, lm, out fy0) && !HasSolidObstacleAtPublic(p0, fy0, om))
+                {
+                    boardPos = new Vector3(p0.x, fy0, p0.z);
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        public static Vector3 GetPilotPlatformBoardPos(int platId, Vector3 refPos, GameObject fallbackGo)
+        {
+            for (int i = 0; i < _v4Platforms.Count; i++)
+            {
+                if (_v4Platforms[i].Id == platId)
+                {
+                    Vector3 bp;
+                    if (TryComputePlatformBoardPoint(_v4Platforms[i], refPos, out bp))
+                        return bp;
+                    break;
+                }
             }
             return fallbackGo != null ? fallbackGo.transform.position : Vector3.zero;
         }
@@ -965,6 +1037,8 @@ namespace OC2StateBridge
             {
                 try
                 {
+                    int plLm, plOm;
+                    GetPhysicsMasks(out plLm, out plOm);
                     PilotMovement[] pms = UnityEngine.Object.FindObjectsOfType<PilotMovement>();
                     for (int i = 0; i < pms.Length; i++)
                     {
@@ -977,6 +1051,22 @@ namespace OC2StateBridge
                         pi.IsRotation = (pm is PilotRotation);
                         pi.InitPos = pm.transform.position;
                         pi.InitRotY = pm.transform.eulerAngles.y;
+                        Collider[] childCols = pm.gameObject.GetComponentsInChildren<Collider>(false);
+                        System.Collections.Generic.List<Collider> fCols = new System.Collections.Generic.List<Collider>(4);
+                        if (childCols != null)
+                        {
+                            for (int ci = 0; ci < childCols.Length; ci++)
+                            {
+                                Collider cc = childCols[ci];
+                                if (cc == null || cc.isTrigger || !cc.enabled || cc.gameObject == null) continue;
+                                if (((1 << cc.gameObject.layer) & plLm) == 0) continue;
+                                if (cc.GetComponent<AttachStation>() != null || cc.GetComponentInParent<AttachStation>() != null) continue;
+                                Bounds cb = cc.bounds;
+                                if (cb.size.x < 0.45f || cb.size.z < 0.45f) continue;
+                                fCols.Add(cc);
+                            }
+                        }
+                        pi.FloorCols = fCols.ToArray();
                         _v4Platforms.Add(pi);
                     }
                 }

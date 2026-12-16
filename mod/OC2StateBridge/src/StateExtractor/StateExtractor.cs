@@ -199,8 +199,8 @@ namespace OC2StateBridge
             float tS0 = Time.realtimeSinceStartup;
             WriteLiveStationsV4(w, false, false);
             LastStationsMs = (Time.realtimeSinceStartup - tS0) * 1000f;
-            _reachValid = false;
             WritePlatformsV4(w);
+            _reachValid = false;
             float tE0 = Time.realtimeSinceStartup;
             if (roundActive)
             {
@@ -297,15 +297,51 @@ namespace OC2StateBridge
         {
             w.Key("platforms");
             w.BeginArray();
+            int gid0 = 0, gid1 = 0;
+            Vector2 fvelTmp;
+            if (_players != null && _players.Length > 0 && _players[0] != null)
+                GetChefFloorMotion(_players[0], out gid0, out fvelTmp);
+            if (_players != null && _players.Length > 1 && _players[1] != null)
+                GetChefFloorMotion(_players[1], out gid1, out fvelTmp);
+
             for (int i = 0; i < _v4Platforms.Count; i++)
             {
                 CachedPlatformInfo pi = _v4Platforms[i];
                 if (pi.Go == null || !pi.Go.activeInHierarchy) continue;
+                _objById[pi.Id] = pi.Go;
+
+                int onMask = 0;
+                if (gid0 == pi.Id) onMask |= 1;
+                if (gid1 == pi.Id) onMask |= 2;
+
+                Vector3 defaultBoardPos;
+                Vector3 centerRef = pi.Go.transform.position;
+                bool hasBoard = TryComputePlatformBoardPoint(pi, centerRef, out defaultBoardPos);
+
+                int pInt = 0;
+                if (hasBoard && _reachValid && _players != null)
+                {
+                    for (int ci = 0; ci < 2 && ci < _players.Length; ci++)
+                    {
+                        if (_players[ci] == null) continue;
+                        if ((onMask & (1 << ci)) != 0) continue; // already standing on this platform
+                        Vector3 bpChef;
+                        if (TryComputePlatformBoardPoint(pi, _players[ci].transform.position, out bpChef))
+                        {
+                            if (IsReachableFor(ci, bpChef, true, -0.55f, 0.82f))
+                                pInt |= (1 << ci);
+                        }
+                    }
+                }
+
                 w.BeginObject();
                 w.Key("id"); w.Value(pi.Id);
                 w.Key("name"); w.Value(pi.Name);
                 w.Key("is_rot"); w.Value(pi.IsRotation);
                 w.Key("pos"); WriteVec3(w, pi.Go.transform.position);
+                w.Key("board_pos"); WriteVec3(w, defaultBoardPos);
+                w.Key("p_int"); w.Value(pInt);
+                w.Key("on_mask"); w.Value(onMask);
                 w.Key("rot_y"); w.Value(Mathf.Round(pi.Go.transform.eulerAngles.y * 100f) / 100f);
                 w.Key("init_pos"); WriteVec3(w, pi.InitPos);
                 w.Key("init_rot_y"); w.Value(Mathf.Round(pi.InitRotY * 100f) / 100f);
