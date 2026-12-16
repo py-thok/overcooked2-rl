@@ -40,6 +40,7 @@ from oc2_rl.real_native.native_obs import (
     EGO_GRID_SZ,
     MAX_ACTIONS,
     MAX_ENT,
+    MAX_ING_SLOTS,
     NATIVE_CURIOSITY_DIM,
     NUM_ENTITY_SKILLS,
     OP_INTERACT,
@@ -50,6 +51,7 @@ from oc2_rl.real_native.native_obs import (
     NativeObsV4,
     apply_intent_features,
     decode_skill_action,
+    ent_dim_for_version,
 )
 
 
@@ -335,8 +337,12 @@ class OC2NativeRealEnv:
         seed: int = 0,
         windowed: bool = False,
         boot_sem: Any = None,
+        obs_version: str = "v413",
+        sk_augment: bool = False,
     ):
         self.game_dir = os.path.abspath(game_dir)
+        self.obs_version = str(obs_version)
+        self.sk_augment = bool(sk_augment)
         self._port_pool = port_pool
         self.port = self._port_pool.acquire(preferred=int(port)) if self._port_pool is not None else int(port)
         self.scenes = list(scenes)
@@ -742,7 +748,11 @@ class OC2NativeRealEnv:
                     except Exception:
                         pass
 
-        self._obs_builder = NativeObsBuilderV4(li_json)
+        slot_perm = None
+        if self.sk_augment:
+            slot_perm = list(range(MAX_ING_SLOTS))
+            self.rng.shuffle(slot_perm)
+        self._obs_builder = NativeObsBuilderV4(li_json, obs_version=self.obs_version, slot_perm=slot_perm)
         self._eps_since_spawn += 1
         self._sym_id = int(sym_id) if sym_id is not None else (self.rng.randint(0, 7) if self.d4_augment else 0)
         rnd = st.get("round") or {}
@@ -1075,9 +1085,13 @@ class ParallelNativeRealVecEnv:
         fake_nprocs: int = 2,
         stagger_episodes: bool = True,
         seed: int = 42,
+        obs_version: str = "v413",
+        sk_augment: bool = False,
     ):
         self.num_envs = int(num_envs)
         self.scenes = list(scenes)
+        self.obs_version = str(obs_version)
+        self.sk_augment = bool(sk_augment)
         self.port_pool = DynamicPortPool(port_min=base_port, port_max=port_max)
         self.envs: List[OC2NativeRealEnv] = []
         n_cpus = os.cpu_count() or 64
@@ -1107,6 +1121,8 @@ class ParallelNativeRealVecEnv:
                     first_ep_max_steps=first_max,
                     ep_jitter_steps=jitter,
                     seed=seed + i * 97,
+                    obs_version=self.obs_version,
+                    sk_augment=self.sk_augment,
                 )
             )
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.num_envs)
@@ -1115,8 +1131,9 @@ class ParallelNativeRealVecEnv:
     @staticmethod
     def pack_obs(obs_pairs: List[List[NativeObsV4]]) -> Dict[str, np.ndarray]:
         E = len(obs_pairs)
+        d_ent = int(obs_pairs[0][0].entities.shape[-1]) if E > 0 else D_ENT
         ego = np.zeros((E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
-        ent = np.zeros((E, 2, MAX_ENT, D_ENT), dtype=np.float32)
+        ent = np.zeros((E, 2, MAX_ENT, d_ent), dtype=np.float32)
         emask = np.zeros((E, 2, MAX_ENT), dtype=bool)
         gvec = np.zeros((E, 2, D_GLOB), dtype=np.float32)
         amask = np.zeros((E, 2, MAX_ACTIONS), dtype=bool)
@@ -1226,18 +1243,18 @@ class ParallelNativeRealVecEnv:
         self._pool.shutdown(wait=False)
 
 
-def _shm_layout(E: int) -> Tuple[int, Dict[str, Tuple[int, Tuple[int, ...], Any]]]:
+def _shm_layout(E: int, d_ent: int = D_ENT) -> Tuple[int, Dict[str, Tuple[int, Tuple[int, ...], Any]]]:
     """Compute 8-byte-aligned SharedMemory layout for zero-copy multi-process v4 observations."""
     specs = [
         ("ego_grid", (E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), np.float32),
-        ("entities", (E, 2, MAX_ENT, D_ENT), np.float32),
+        ("entities", (E, 2, MAX_ENT, int(d_ent)), np.float32),
         ("entity_mask", (E, 2, MAX_ENT), np.bool_),
         ("globals_vec", (E, 2, D_GLOB), np.float32),
         ("action_mask", (E, 2, MAX_ACTIONS), np.bool_),
         ("curiosity_state", (E, NATIVE_CURIOSITY_DIM), np.float32),
         ("term_curiosity", (E, NATIVE_CURIOSITY_DIM), np.float32),
         ("final_ego_grid", (E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), np.float32),
-        ("final_entities", (E, 2, MAX_ENT, D_ENT), np.float32),
+        ("final_entities", (E, 2, MAX_ENT, int(d_ent)), np.float32),
         ("final_entity_mask", (E, 2, MAX_ENT), np.bool_),
         ("final_globals_vec", (E, 2, D_GLOB), np.float32),
     ]
@@ -1269,7 +1286,8 @@ def _shard_worker_main(
 ) -> None:
     """Independent OS process owning a slice [s0:s1] of Unity instances (ZERO Python GIL contention!)."""
     shm = shared_memory.SharedMemory(name=shm_name)
-    _, layout = _shm_layout(total_envs)
+    d_ent = ent_dim_for_version(str(env_kwargs.get("obs_version", "v413")))
+    _, layout = _shm_layout(total_envs, d_ent=d_ent)
     views = _attach_shm_views(shm.buf, layout)
     local_n = s1 - s0
 
@@ -1304,6 +1322,8 @@ def _shard_worker_main(
                 first_ep_max_steps=first_max,
                 ep_jitter_steps=jitter,
                 seed=int(env_kwargs["seed"]) + g_i * 97,
+                obs_version=str(env_kwargs.get("obs_version", "v413")),
+                sk_augment=bool(env_kwargs.get("sk_augment", False)),
             )
         )
 
@@ -1457,15 +1477,20 @@ class ShardedSubprocNativeVecEnv:
         stagger_episodes: bool = True,
         num_proc_shards: int = 0,
         seed: int = 42,
+        obs_version: str = "v413",
+        sk_augment: bool = False,
     ):
         self.num_envs = int(num_envs)
         self.scenes = list(scenes)
+        self.obs_version = str(obs_version)
+        self.sk_augment = bool(sk_augment)
+        self.d_ent = ent_dim_for_version(self.obs_version)
         if num_proc_shards <= 0:
             # Target ~3–4 Unity envs per Python process (e.g. 48 envs -> 12 processes, 24 envs -> 8 processes)
             num_proc_shards = max(1, min(self.num_envs, (self.num_envs + 3) // 4))
         self.num_shards = min(int(num_proc_shards), self.num_envs)
 
-        nbytes, self._layout = _shm_layout(self.num_envs)
+        nbytes, self._layout = _shm_layout(self.num_envs, d_ent=self.d_ent)
         self._shm = shared_memory.SharedMemory(create=True, size=nbytes)
         self._views = _attach_shm_views(self._shm.buf, self._layout)
         self._obs_dict = {
@@ -1512,6 +1537,8 @@ class ShardedSubprocNativeVecEnv:
                 "fake_nprocs": int(fake_nprocs),
                 "stagger_episodes": bool(stagger_episodes),
                 "seed": int(seed),
+                "obs_version": self.obs_version,
+                "sk_augment": self.sk_augment,
             }
             p = ctx.Process(
                 target=_shard_worker_main,
@@ -1644,6 +1671,8 @@ def make_native_vec_env(
     use_subproc: bool = True,
     num_proc_shards: int = 0,
     seed: int = 42,
+    obs_version: str = "v413",
+    sk_augment: bool = False,
 ):
     """Create ShardedSubprocNativeVecEnv (zero-GIL) for >=4 envs, else in-process ParallelNativeRealVecEnv."""
     if use_subproc and int(num_envs) >= 4:
@@ -1663,6 +1692,8 @@ def make_native_vec_env(
             stagger_episodes=stagger_episodes,
             num_proc_shards=num_proc_shards,
             seed=seed,
+            obs_version=obs_version,
+            sk_augment=sk_augment,
         )
     return ParallelNativeRealVecEnv(
         game_dir=game_dir,
@@ -1679,4 +1710,6 @@ def make_native_vec_env(
         fake_nprocs=fake_nprocs,
         stagger_episodes=stagger_episodes,
         seed=seed,
+        obs_version=obs_version,
+        sk_augment=sk_augment,
     )

@@ -1,0 +1,100 @@
+# v4.14 Controlled A/B Experiment — TREATMENT arm (Zero-Prior v4.14 architecture: lossless non-aliased slot encoding +
+# exact S_K-invariant ThermometerPairwiseKernel & RelationalPairModule + episode S_K augmentation +
+# additively factored S_K-invariant/monotonic-topology curiosity + episodic adv_int + EV-debiased RunningAdvantageRMS).
+exp_name: v414ab_v414
+device: cuda:1
+infer_device: cuda:1
+seed: 4214
+runs_root: runs
+total_steps: 2000000
+save_every_updates: 20
+archive_dir: runs/v414ab_v414_archive
+archive_every_updates: 25
+
+model:
+  d_model: 192
+  n_heads: 6
+  actor_layers: 4
+  critic_d_model: 160
+  critic_layers: 2
+  hidden_dim: 256
+  logit_softcap: 15.0
+  sk_equivariant: true
+
+env:
+  game_dir: /home/coder/oc2_linux
+  obs_version: v414
+  sk_augment: true
+  num_envs: 24
+  base_port: 12000
+  port_max: 12900
+  max_skill_dt: 1.8
+  skill_timescale: 2.0
+  async_mode: true
+  use_subproc: true
+  num_proc_shards: 6
+  max_batch_wait_ms: 4.0
+  max_steps: 2500
+  d4_augment: true
+  max_rss_mb: 1650.0
+  episodes_per_scene: 1
+  pin_cores: false
+  fake_nprocs: 2
+  stagger_episodes: true
+  scenes:
+    - s_balloon_6_4
+    - s_balloon_2_2
+    - s_city_h3
+
+ppo:
+  rollout_steps: 96
+  batch_trajs: 32
+  max_policy_lag: 6
+  chunk_len: 16
+  batch_chunks: 96
+  ppo_epochs: 4
+  lr_actor: 0.00025
+  lr_critic: 0.0004
+  weight_decay: 0.0001
+  gamma: 0.995
+  gamma_int: 0.99
+  dt_ref: 0.65
+  gae_lambda: 0.95
+  gae_lambda_ext: 0.95
+  clip_eps: 0.2
+  ent_coef_start: 0.012
+  ent_coef_end: 0.003
+  max_grad_norm: 0.5
+  target_kl: 0.025
+  use_amp: true
+  episodic_int: true
+  ev_debiased_adv: true
+  ev_floor_frac: 0.25
+
+curiosity:
+  factored: true
+  w_proc: 1.0
+  w_topo: 1.0
+  feat_dim: 128
+  rnd_lr: 0.0003
+  min_rms: 0.25
+  int_coef_start: 0.25
+  int_coef_end: 0.04
+  rnd_update_proportion: 0.25
+  ep_capacity: 128
+  ep_k: 5
+
+plr:
+  enabled: true
+  ema_alpha: 0.15
+  start_unlocked_tiers: 1
+  unlock_min_deliv: 1.0
+  unlock_frac: 0.8
+  unsolved_floor: 0.35
+  frontier_mix: 1.0
+  step_normalize: true
+  custom_tiers:
+    - [s_balloon_6_4, s_balloon_2_2, s_city_h3]
+
+sil:
+  enabled: false

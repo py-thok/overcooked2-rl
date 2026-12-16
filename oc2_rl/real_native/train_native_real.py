@@ -15,6 +15,7 @@ import argparse
 import concurrent.futures
 import datetime
 import json
+import math
 import os
 import sys
 import time
@@ -28,7 +29,12 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from oc2_rl.algo.curiosity import EpisodicNoveltyTracker, RNDModule
+from oc2_rl.algo.curiosity import (
+    EpisodicNoveltyTracker,
+    FactoredEpisodicNoveltyTracker,
+    FactoredRNDModule,
+    RNDModule,
+)
 from oc2_rl.algo.sil import SILReplay
 from oc2_rl.real_native.native_env import (
     ALL_44_REAL_SCENES,
@@ -46,6 +52,8 @@ from oc2_rl.real_native.native_obs import (
     MAX_ENT,
     NATIVE_CURIOSITY_DIM,
     NUM_ENTITY_SKILLS,
+    V414_CUR_PROC_DIM,
+    ent_dim_for_version,
 )
 from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
 
@@ -91,6 +99,47 @@ def compute_gae_vec_exact(
         adv[t] = last_gae
     ret = adv + values
     return adv, ret
+
+
+class RunningAdvantageRMS:
+    """Slow-EMA advantage RMS tracker for EV-debiased extrinsic/intrinsic advantage combination (v4.14).
+
+    Corrects the sqrt((1 - EV_int) / (1 - EV_ext)) inflation caused by dividing advantages by PopArt
+    RETURN standard deviation sigma_R, while the floor `floor_frac * sigma_R` guarantees strict
+    boundedness on zero-delivery batches and as EV -> 1.
+    """
+
+    def __init__(self, beta: float = 0.02):
+        self.beta = float(beta)
+        self.ms = 0.0
+        self.initialized = False
+
+    def update(self, adv: np.ndarray) -> float:
+        if adv.size == 0:
+            return self.rms
+        b_ms = float(np.mean(np.square(adv.astype(np.float64))))
+        if not self.initialized:
+            self.ms = b_ms
+            self.initialized = True
+        else:
+            self.ms = (1.0 - self.beta) * self.ms + self.beta * b_ms
+        return self.rms
+
+    @property
+    def rms(self) -> float:
+        return float(math.sqrt(max(self.ms, 0.0)))
+
+    def effective_scale(self, popart_sigma: float, floor_frac: float = 0.25) -> float:
+        return float(max(self.rms, float(floor_frac) * float(popart_sigma), 1e-3))
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {"ms": self.ms, "initialized": self.initialized, "beta": self.beta}
+
+    def load_state_dict(self, st: Optional[Dict[str, Any]]) -> None:
+        if not st:
+            return
+        self.ms = float(st.get("ms", self.ms))
+        self.initialized = bool(st.get("initialized", self.initialized))
 
 
 def combine_advantages_scaled(
@@ -349,10 +398,10 @@ def resume_training_state(
 
 
 class NativeV4RolloutBuffer:
-    def __init__(self, T: int, E: int, hidden_dim: int, obs_dtype: Any = np.float32):
-        self.T, self.E, self.H = T, E, hidden_dim
+    def __init__(self, T: int, E: int, hidden_dim: int, obs_dtype: Any = np.float32, d_ent: int = D_ENT):
+        self.T, self.E, self.H, self.d_ent = T, E, hidden_dim, int(d_ent)
         self.ego_grid = np.zeros((T, E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=obs_dtype)
-        self.entities = np.zeros((T, E, 2, MAX_ENT, D_ENT), dtype=obs_dtype)
+        self.entities = np.zeros((T, E, 2, MAX_ENT, self.d_ent), dtype=obs_dtype)
         self.entity_mask = np.zeros((T, E, 2, MAX_ENT), dtype=bool)
         self.globals_vec = np.zeros((T, E, 2, D_GLOB), dtype=obs_dtype)
         self.action_mask = np.zeros((T, E, 2, MAX_ACTIONS), dtype=bool)
@@ -436,10 +485,11 @@ def run_sil_updates(
         rst = torch.as_tensor(smp["resets"], device=device)          # (n, L)
         ret = torch.as_tensor(smp["returns"], device=device).float() # (n, L)
         agent.train()
+        de = int(ent.shape[-1])
         with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
             logits, _, _ = agent.actor.forward_seq(
                 ego.transpose(1, 2).reshape(n * 2, L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
-                ent.transpose(1, 2).reshape(n * 2, L, MAX_ENT, D_ENT),
+                ent.transpose(1, 2).reshape(n * 2, L, MAX_ENT, de),
                 em.transpose(1, 2).reshape(n * 2, L, MAX_ENT),
                 gv.transpose(1, 2).reshape(n * 2, L, D_GLOB),
                 h0.reshape(1, n * 2, agent.hidden_dim),
@@ -448,7 +498,7 @@ def run_sil_updates(
             ve_pred, _ = agent.critic(
                 ego[:, :, 0].reshape(n * L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
                 ego[:, :, 1].reshape(n * L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
-                ent[:, :, 0].reshape(n * L, MAX_ENT, D_ENT),
+                ent[:, :, 0].reshape(n * L, MAX_ENT, de),
                 em[:, :, 0].reshape(n * L, MAX_ENT),
                 gv[:, :, 0].reshape(n * L, D_GLOB),
                 gv[:, :, 1].reshape(n * L, D_GLOB),
@@ -507,6 +557,17 @@ def train_native(cfg: Dict[str, Any]) -> str:
     p_cfg = cfg["ppo"]
     c_cfg = cfg.get("curiosity", {})
 
+    obs_version = str(e_cfg.get("obs_version", "v413"))
+    sk_equivariant = bool(m_cfg.get("sk_equivariant", obs_version == "v414"))
+    sk_augment = bool(e_cfg.get("sk_augment", sk_equivariant))
+    d_ent = ent_dim_for_version(obs_version)
+    factored_cur = bool(c_cfg.get("factored", obs_version == "v414"))
+    cur_weights = (float(c_cfg.get("w_proc", 1.0)), float(c_cfg.get("w_topo", 1.0)))
+    cur_slices = ((0, V414_CUR_PROC_DIM), (V414_CUR_PROC_DIM, NATIVE_CURIOSITY_DIM))
+    episodic_int = bool(p_cfg.get("episodic_int", obs_version == "v414"))
+    ev_debiased_adv = bool(p_cfg.get("ev_debiased_adv", obs_version == "v414"))
+    ev_floor_frac = float(p_cfg.get("ev_floor_frac", 0.25))
+
     agent = NativeRealMAPPOAgent(
         d_model=int(m_cfg.get("d_model", 192)),
         n_heads=int(m_cfg.get("n_heads", 6)),
@@ -515,22 +576,32 @@ def train_native(cfg: Dict[str, Any]) -> str:
         critic_layers=int(m_cfg.get("critic_layers", 2)),
         hidden_dim=int(m_cfg.get("hidden_dim", 256)),
         logit_softcap=float(m_cfg.get("logit_softcap", 15.0)),
+        sk_equivariant=sk_equivariant,
     ).to(device)
     n_params = sum(p.numel() for p in agent.parameters())
     n_act = sum(p.numel() for p in agent.actor.parameters())
     n_cri = sum(p.numel() for p in agent.critic.parameters())
     print(
-        f"[NativeV4-2P] Device={device} | Params={n_params:,} (Actor={n_act:,}, IndepCritic={n_cri:,}) | "
-        f"ZERO Dropout, ZERO Shaping, 2P Co-op Pointer Skills + Live Ego Terrain",
+        f"[NativeV4-2P] Device={device} | obs={obs_version} sk_eq={sk_equivariant} factCur={factored_cur} "
+        f"epInt={episodic_int} evDebias={ev_debiased_adv} | Params={n_params:,} (Actor={n_act:,}, IndepCritic={n_cri:,})",
         flush=True,
     )
 
-    rnd = RNDModule(
-        in_dim=NATIVE_CURIOSITY_DIM,
-        feat_dim=int(c_cfg.get("feat_dim", 128)),
-        lr=float(c_cfg.get("rnd_lr", 3e-4)),
-        min_rms=float(c_cfg.get("min_rms", 0.25)),
-    ).to(device)
+    if factored_cur:
+        rnd: nn.Module = FactoredRNDModule(
+            slices=cur_slices,
+            weights=cur_weights,
+            feat_dim=int(c_cfg.get("feat_dim", 128)),
+            lr=float(c_cfg.get("rnd_lr", 3e-4)),
+            min_rms=float(c_cfg.get("min_rms", 0.25)),
+        ).to(device)
+    else:
+        rnd = RNDModule(
+            in_dim=NATIVE_CURIOSITY_DIM,
+            feat_dim=int(c_cfg.get("feat_dim", 128)),
+            lr=float(c_cfg.get("rnd_lr", 3e-4)),
+            min_rms=float(c_cfg.get("min_rms", 0.25)),
+        ).to(device)
 
     scenes = list(e_cfg.get("scenes", MVP_4_SCENES))
     plr_cfg = cfg.get("plr", {})
@@ -587,16 +658,30 @@ def train_native(cfg: Dict[str, Any]) -> str:
         use_subproc=use_subproc,
         num_proc_shards=num_proc_shards,
         seed=seed,
+        obs_version=obs_version,
+        sk_augment=sk_augment,
     )
 
-    ep_nov = EpisodicNoveltyTracker(
-        num_envs=E,
-        state_dim=NATIVE_CURIOSITY_DIM,
-        capacity=int(c_cfg.get("ep_capacity", 128)),
-        k=int(c_cfg.get("ep_k", 5)),
-    )
+    if factored_cur:
+        ep_nov: Any = FactoredEpisodicNoveltyTracker(
+            num_envs=E,
+            slices=cur_slices,
+            weights=cur_weights,
+            capacity=int(c_cfg.get("ep_capacity", 128)),
+            k=int(c_cfg.get("ep_k", 5)),
+        )
+    else:
+        ep_nov = EpisodicNoveltyTracker(
+            num_envs=E,
+            state_dim=NATIVE_CURIOSITY_DIM,
+            capacity=int(c_cfg.get("ep_capacity", 128)),
+            k=int(c_cfg.get("ep_k", 5)),
+        )
+    adv_ext_rms = RunningAdvantageRMS(beta=0.02)
+    adv_int_rms = RunningAdvantageRMS(beta=0.02)
 
-    buf = NativeV4RolloutBuffer(T=T, E=E, hidden_dim=agent.hidden_dim)
+    buf = NativeV4RolloutBuffer(T=T, E=E, hidden_dim=agent.hidden_dim, d_ent=d_ent)
+    term_cs_sync = np.zeros((T, E, NATIVE_CURIOSITY_DIM), dtype=np.float32)
     total_steps = int(cfg.get("total_steps", 4_000_000))
     rem_steps = max(T * E, total_steps - global_steps)
     num_updates = start_upd - 1 + max(1, rem_steps // (T * E))
@@ -618,7 +703,10 @@ def train_native(cfg: Dict[str, Any]) -> str:
     obs = vec_env.reset(scene_list=init_scenes)
     if not (resume_ckpt and os.path.exists(resume_ckpt)):
         rnd.warmup_stats(torch.as_tensor(obs["curiosity_state"], device=device))
-    ep_nov.score_and_add(obs["curiosity_state"])
+    if factored_cur:
+        ep_nov.seed_batch(obs["curiosity_state"])
+    else:
+        ep_nov.score_and_add(obs["curiosity_state"])
     h = agent.init_hidden(E * 2, device)
     prev_done = np.zeros(E, dtype=bool)
 
@@ -681,7 +769,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
 
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
                     ego_t = torch.as_tensor(obs["ego_grid"].reshape(E * 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), device=device)
-                    ent_t = torch.as_tensor(obs["entities"].reshape(E * 2, MAX_ENT, D_ENT), device=device)
+                    ent_t = torch.as_tensor(obs["entities"].reshape(E * 2, MAX_ENT, d_ent), device=device)
                     em_t = torch.as_tensor(obs["entity_mask"].reshape(E * 2, MAX_ENT), device=device)
                     g_t = torch.as_tensor(obs["globals_vec"].reshape(E * 2, D_GLOB), device=device)
                     am_t = torch.as_tensor(obs["action_mask"].reshape(E * 2, MAX_ACTIONS), device=device)
@@ -709,15 +797,26 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 # Pure discrete-milestone gating: r_int fires ONLY on genuine kitchen state change
                 # ||term_cs - cur_cs|| > 1e-3 (step-rate invariant, zero idle/stalled/spam exploit!)
                 term_cs = np.stack([inf["terminal_curiosity_state"] for inf in infos], axis=0)
-                delta_cs = np.linalg.norm(term_cs - buf.curiosity_state[t], axis=-1)
-                chg_cs = (delta_cs > 1e-3).astype(np.float32)
-                with torch.no_grad():
-                    r_rnd = rnd.compute_modulator(torch.as_tensor(term_cs, device=device)).cpu().numpy()
-                r_ep = np.zeros(E, dtype=np.float32)
-                for idx_e in range(E):
-                    if chg_cs[idx_e] > 0.5:
-                        r_ep[idx_e] = ep_nov.score_and_add_one(idx_e, term_cs[idx_e])
-                buf.r_int[t] = np.clip(r_ep * r_rnd * chg_cs, 0.0, 5.0)
+                term_cs_sync[t] = term_cs
+                if factored_cur:
+                    with torch.no_grad():
+                        alphas_l = [a.cpu().numpy() for a in rnd.compute_modulators(torch.as_tensor(term_cs, device=device))]
+                    for idx_e in range(E):
+                        r_val, _ = ep_nov.score_transition_one(
+                            idx_e, buf.curiosity_state[t, idx_e], term_cs[idx_e],
+                            [float(al[idx_e]) for al in alphas_l],
+                        )
+                        buf.r_int[t, idx_e] = r_val
+                else:
+                    delta_cs = np.linalg.norm(term_cs - buf.curiosity_state[t], axis=-1)
+                    chg_cs = (delta_cs > 1e-3).astype(np.float32)
+                    with torch.no_grad():
+                        r_rnd = rnd.compute_modulator(torch.as_tensor(term_cs, device=device)).cpu().numpy()
+                    r_ep = np.zeros(E, dtype=np.float32)
+                    for idx_e in range(E):
+                        if chg_cs[idx_e] > 0.5:
+                            r_ep[idx_e] = ep_nov.score_and_add_one(idx_e, term_cs[idx_e])
+                    buf.r_int[t] = np.clip(r_ep * r_rnd * chg_cs, 0.0, 5.0)
 
                 # Exact truncated bootstrapping using PRE-RESET final_obs!
                 trunc_idxs = [
@@ -759,7 +858,10 @@ def train_native(cfg: Dict[str, Any]) -> str:
                     for idx_d in np.where(done)[0]:
                         ep_nov.reset_env(int(idx_d))
                         # Seed fresh episode's step 0 into this exact env's episodic memory cleanly
-                        ep_nov.score_and_add_one(int(idx_d), obs["curiosity_state"][idx_d])
+                        if factored_cur:
+                            ep_nov.seed_one(int(idx_d), obs["curiosity_state"][idx_d])
+                        else:
+                            ep_nov.score_and_add_one(int(idx_d), obs["curiosity_state"][idx_d])
                         if "episode_score" in infos[idx_d] and not infos[idx_d].get("is_stagger_ep", False):
                             ep_sc = float(infos[idx_d]["episode_score"])
                             recent_scores.append(ep_sc)
@@ -791,8 +893,10 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 lam=float(p_cfg.get("gae_lambda_ext", p_cfg.get("gae_lambda", 0.95))),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
+            int_term = buf.terminated if episodic_int else np.zeros_like(buf.terminated)
+            int_trunc = buf.truncated if episodic_int else np.zeros_like(buf.truncated)
             adv_int, ret_int = compute_gae_vec_exact(
-                buf.r_int, buf.v_int, last_vi_np, np.zeros_like(buf.terminated), np.zeros_like(buf.truncated), buf.final_v_int,
+                buf.r_int, buf.v_int, last_vi_np, int_term, int_trunc, buf.final_v_int,
                 gamma=float(p_cfg.get("gamma_int", 0.99)), lam=float(p_cfg.get("gae_lambda", 0.95)),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
@@ -810,12 +914,23 @@ def train_native(cfg: Dict[str, Any]) -> str:
             ret_int_t = torch.as_tensor(ret_int, device=device)
             agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
             agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
-            rnd_loss = rnd.update_predictor(
-                torch.as_tensor(buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM), device=device),
-                update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
-            )
+            if factored_cur:
+                chg_masks = [
+                    (np.linalg.norm(term_cs_sync[..., s:e] - buf.curiosity_state[..., s:e], axis=-1) > 1e-3).astype(np.float32)
+                    for s, e in cur_slices
+                ]
+                rnd_loss = rnd.update_predictors(
+                    torch.as_tensor(term_cs_sync, device=device),
+                    chg_masks,
+                    update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
+                )
+            else:
+                rnd_loss = rnd.update_predictor(
+                    torch.as_tensor(buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM), device=device),
+                    update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
+                )
 
-            sync_scenes = list(getattr(env, "cur_scenes", [""] * E))
+            sync_scenes = list(getattr(vec_env, "cur_scenes", [""] * E))
             if len(sync_scenes) != E:
                 sync_scenes = [""] * E
             ent_coefs_b = compute_per_traj_ent_coefs(
@@ -827,10 +942,16 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 fallback_ent_coef=ent_coef,
             )
             ent_coef = float(np.mean(ent_coefs_b)) if ent_coefs_b.size > 0 else float(ent_coef)
+            ext_sig = float(agent.critic.v_ext_head.sigma.item())
+            int_sig = float(agent.critic.v_int_head.sigma.item())
+            adv_ext_rms.update(adv_ext)
+            adv_int_rms.update(adv_int)
+            eff_ext_scale = adv_ext_rms.effective_scale(ext_sig, ev_floor_frac) if ev_debiased_adv else ext_sig
+            eff_int_scale = adv_int_rms.effective_scale(int_sig, ev_floor_frac) if ev_debiased_adv else int_sig
             adv_comb, _ = combine_advantages_scaled(
                 adv_ext, adv_int, [""] * E, None, int_coef, int_coef, int_coef,
-                ext_scale=float(agent.critic.v_ext_head.sigma.item()),
-                int_scale=float(agent.critic.v_int_head.sigma.item()),
+                ext_scale=eff_ext_scale,
+                int_scale=eff_int_scale,
             )
 
             # Chunked Recurrent BPTT PPO update
@@ -873,7 +994,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
 
                     # Actor sequences (B*2, L, ...)
                     mb_ego = c_ego[mb].transpose(1, 2).reshape(B * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT, D_ENT)
+                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT, d_ent)
                     mb_em = c_em[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT)
                     mb_g = c_g[mb].transpose(1, 2).reshape(B * 2, chunk_len, D_GLOB)
                     mb_am = c_am[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ACTIONS)
@@ -886,7 +1007,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
                     # Independent Critic flat batch (B*L, ...)
                     cr_ego0 = c_ego[mb, :, 0].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
                     cr_ego1 = c_ego[mb, :, 1].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, MAX_ENT, D_ENT)
+                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, MAX_ENT, d_ent)
                     cr_em0 = c_em[mb, :, 0].reshape(BL, MAX_ENT)
                     cr_g0 = c_g[mb, :, 0].reshape(BL, D_GLOB)
                     cr_g1 = c_g[mb, :, 1].reshape(BL, D_GLOB)
@@ -960,9 +1081,14 @@ def train_native(cfg: Dict[str, Any]) -> str:
             # Cooking funnel diagnostics straight from clean curiosity_state!
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
             held_pct = 100.0 * float(np.mean(np.any(buf.globals_vec[..., 29] > 0.5, axis=-1)))
-            chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
-            pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
-            plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
+            if obs_version == "v414":
+                chop_pct = 100.0 * float(np.mean(cs_flat[:, 1] > 0.01))
+                pot_pct = 100.0 * float(np.mean(cs_flat[:, 4] > 0.01))
+                plate_pct = 100.0 * float(np.mean(cs_flat[:, 16] > 0.01))
+            else:
+                chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
+                pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
+                plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
             chg_pct = 100.0 * (changed_sum / max(changed_cnt, 1))
             tot_ops = max(int(op_counts.sum()), 1)
             op_pcts = (100.0 * op_counts / tot_ops).round(0).astype(int)
@@ -1081,6 +1207,17 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     with open(os.path.join(run_dir, "config.yaml"), "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
 
+    obs_version = str(e_cfg.get("obs_version", "v413"))
+    sk_equivariant = bool(m_cfg.get("sk_equivariant", obs_version == "v414"))
+    sk_augment = bool(e_cfg.get("sk_augment", sk_equivariant))
+    d_ent = ent_dim_for_version(obs_version)
+    factored_cur = bool(c_cfg.get("factored", obs_version == "v414"))
+    cur_weights = (float(c_cfg.get("w_proc", 1.0)), float(c_cfg.get("w_topo", 1.0)))
+    cur_slices = ((0, V414_CUR_PROC_DIM), (V414_CUR_PROC_DIM, NATIVE_CURIOSITY_DIM))
+    episodic_int = bool(p_cfg.get("episodic_int", obs_version == "v414"))
+    ev_debiased_adv = bool(p_cfg.get("ev_debiased_adv", obs_version == "v414"))
+    ev_floor_frac = float(p_cfg.get("ev_floor_frac", 0.25))
+
     model_kw = dict(
         d_model=int(m_cfg.get("d_model", 192)),
         n_heads=int(m_cfg.get("n_heads", 6)),
@@ -1089,6 +1226,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
         critic_layers=int(m_cfg.get("critic_layers", 2)),
         hidden_dim=int(m_cfg.get("hidden_dim", 256)),
         logit_softcap=float(m_cfg.get("logit_softcap", 15.0)),
+        sk_equivariant=sk_equivariant,
     )
     agent = NativeRealMAPPOAgent(**model_kw).to(device)
     infer_agent = NativeRealMAPPOAgent(**model_kw).to(infer_device).eval()
@@ -1097,16 +1235,27 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     n_critic = sum(p.numel() for p in agent.critic.parameters())
     print(
         f"[NativeV4-2P-ASYNC] Learner={device} | InferServer={infer_device} | "
+        f"obs={obs_version} sk_eq={sk_equivariant} sk_aug={sk_augment} factCur={factored_cur} "
+        f"epInt={episodic_int} evDebias={ev_debiased_adv} | "
         f"Params={n_actor + n_critic:,} (Actor={n_actor:,}, IndepCritic={n_critic:,}) | ZERO Sync Barrier",
         flush=True,
     )
 
-    rnd = RNDModule(
-        in_dim=NATIVE_CURIOSITY_DIM,
-        feat_dim=int(c_cfg.get("feat_dim", 128)),
-        lr=float(c_cfg.get("rnd_lr", 3e-4)),
-        min_rms=float(c_cfg.get("min_rms", 0.25)),
-    ).to(device)
+    if factored_cur:
+        rnd: nn.Module = FactoredRNDModule(
+            slices=cur_slices,
+            weights=cur_weights,
+            feat_dim=int(c_cfg.get("feat_dim", 128)),
+            lr=float(c_cfg.get("rnd_lr", 3e-4)),
+            min_rms=float(c_cfg.get("min_rms", 0.25)),
+        ).to(device)
+    else:
+        rnd = RNDModule(
+            in_dim=NATIVE_CURIOSITY_DIM,
+            feat_dim=int(c_cfg.get("feat_dim", 128)),
+            lr=float(c_cfg.get("rnd_lr", 3e-4)),
+            min_rms=float(c_cfg.get("min_rms", 0.25)),
+        ).to(device)
 
     scenes = list(e_cfg.get("scenes", MVP_4_SCENES))
     use_plr = bool(plr_cfg.get("enabled", True))
@@ -1168,6 +1317,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
         max_batch_wait_ms=float(e_cfg.get("max_batch_wait_ms", 1.5)),
         episodes_per_scene=int(e_cfg.get("episodes_per_scene", 1)),
         seed=seed,
+        obs_version=obs_version,
+        sk_augment=sk_augment,
     )
     if plr is not None:
         sc_p, pr_p = plr.sampling_distribution()
@@ -1180,12 +1331,30 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
         flush=True,
     )
 
-    ep_nov = EpisodicNoveltyTracker(
-        num_envs=E,
-        state_dim=NATIVE_CURIOSITY_DIM,
-        capacity=int(c_cfg.get("ep_capacity", 128)),
-        k=int(c_cfg.get("ep_k", 5)),
-    )
+    if factored_cur:
+        ep_nov: Any = FactoredEpisodicNoveltyTracker(
+            num_envs=E,
+            slices=cur_slices,
+            weights=cur_weights,
+            capacity=int(c_cfg.get("ep_capacity", 128)),
+            k=int(c_cfg.get("ep_k", 5)),
+        )
+    else:
+        ep_nov = EpisodicNoveltyTracker(
+            num_envs=E,
+            state_dim=NATIVE_CURIOSITY_DIM,
+            capacity=int(c_cfg.get("ep_capacity", 128)),
+            k=int(c_cfg.get("ep_k", 5)),
+        )
+    adv_ext_rms = RunningAdvantageRMS(beta=0.02)
+    adv_int_rms = RunningAdvantageRMS(beta=0.02)
+    if resume_ckpt and os.path.exists(resume_ckpt):
+        try:
+            _ck_rms = torch.load(resume_ckpt, map_location="cpu", weights_only=False)
+            adv_ext_rms.load_state_dict(_ck_rms.get("adv_ext_rms"))
+            adv_int_rms.load_state_dict(_ck_rms.get("adv_int_rms"))
+        except Exception:
+            pass
     seeded_envs: set[int] = set()
 
     # v4.13 Self-Imitation Learning success replay (optional, config `sil.enabled`)
@@ -1215,10 +1384,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     _refresh_sil_filter()
 
     # Match SHM float16 storage in async mode: eliminates ~552ms CPU fp16->fp32 cast & halves PCIe H2D traffic!
-    buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim, obs_dtype=np.float16)
+    buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim, obs_dtype=np.float16, d_ent=d_ent)
     term_cs_buf = np.zeros((T, B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
     last_ego_buf = np.zeros((B_TRAJ, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float16)
-    last_ent_buf = np.zeros((B_TRAJ, 2, MAX_ENT, D_ENT), dtype=np.float16)
+    last_ent_buf = np.zeros((B_TRAJ, 2, MAX_ENT, d_ent), dtype=np.float16)
     last_em_buf = np.zeros((B_TRAJ, 2, MAX_ENT), dtype=bool)
     last_g_buf = np.zeros((B_TRAJ, 2, D_GLOB), dtype=np.float16)
     last_cs_buf = np.zeros((B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
@@ -1268,7 +1437,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             cs_init = np.stack(list(pool.booted_curiosities.values()), axis=0)
             rnd.warmup_stats(torch.as_tensor(cs_init, device=device))
         for gid, cs0 in list(pool.booted_curiosities.items()):
-            ep_nov.score_and_add_one(gid, cs0)
+            if factored_cur:
+                ep_nov.seed_one(gid, cs0)
+            else:
+                ep_nov.score_and_add_one(gid, cs0)
             seeded_envs.add(gid)
 
         t_prev_upd = time.time()
@@ -1333,7 +1505,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     gid_drop = int(item["env_id"])
                     if np.any(pool.views["terminated"][sl_drop] | pool.views["truncated"][sl_drop]):
                         ep_nov.reset_env(gid_drop)
-                        ep_nov.score_and_add_one(gid_drop, pool.views["last_curiosity"][sl_drop])
+                        if factored_cur:
+                            ep_nov.seed_one(gid_drop, pool.views["last_curiosity"][sl_drop])
+                        else:
+                            ep_nov.score_and_add_one(gid_drop, pool.views["last_curiosity"][sl_drop])
                     pool.release_slot(sl_drop)
                     continue
                 lags.append(lag)
@@ -1404,31 +1579,67 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 pool.release_slot(sl)
 
             # 3. Exact per-env ordered RND x NGU intrinsic rewards!
-            #    Gate strictly on genuine discrete-milestone kitchen transformation ||z_after - z_before|| > 1e-3:
-            #    step-rate invariant (zero 0.16s spam inflation, zero idle/extinguisher/counter-shuffle novelty,
-            #    and prevents 128-slot episodic ring buffer flush!).
-            delta_cs = np.linalg.norm(term_cs_buf - buf.curiosity_state, axis=-1)
-            changed_mask = (delta_cs > 1e-3).astype(np.float32)
-            with torch.no_grad():
-                r_rnd_flat = rnd.compute_modulator(
-                    torch.as_tensor(term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
-                ).cpu().numpy()
-            r_rnd = r_rnd_flat.reshape(T, B_TRAJ)
-            r_ep = np.zeros((T, B_TRAJ), dtype=np.float32)
+            #    In v4.14 factored mode, Channel 0 (physical transforms) and Channel 1 (monotonic topology)
+            #    use completely disjoint episodic hash tables & RND predictors (zero Cartesian state resurrection!).
             done_arr = np.logical_or(buf.terminated, buf.truncated)
-            for b, item in enumerate(collected):
-                gid = int(item["env_id"])
-                if gid not in seeded_envs:
-                    ep_nov.score_and_add_one(gid, buf.curiosity_state[0, b])
-                    seeded_envs.add(gid)
-                for t in range(T):
-                    if changed_mask[t, b] > 0.5:
-                        r_ep[t, b] = ep_nov.score_and_add_one(gid, term_cs_buf[t, b])
-                    if done_arr[t, b]:
-                        ep_nov.reset_env(gid)
-                        nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
-                        ep_nov.score_and_add_one(gid, nxt_cs)
-            buf.r_int = np.clip(r_ep * r_rnd * changed_mask, 0.0, 5.0)
+            rint_proc_mean = 0.0
+            rint_topo_mean = 0.0
+            if factored_cur:
+                chg_masks_f = [
+                    (np.linalg.norm(term_cs_buf[..., s:e] - buf.curiosity_state[..., s:e], axis=-1) > 1e-3).astype(np.float32)
+                    for s, e in cur_slices
+                ]
+                with torch.no_grad():
+                    alphas_f = [
+                        a.cpu().numpy().reshape(T, B_TRAJ)
+                        for a in rnd.compute_modulators(
+                            torch.as_tensor(term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
+                        )
+                    ]
+                r_ch_sum = np.zeros(len(cur_slices), dtype=np.float64)
+                for b, item in enumerate(collected):
+                    gid = int(item["env_id"])
+                    if gid not in seeded_envs:
+                        ep_nov.seed_one(gid, buf.curiosity_state[0, b])
+                        seeded_envs.add(gid)
+                    for t in range(T):
+                        r_val, r_ch = ep_nov.score_transition_one(
+                            gid,
+                            buf.curiosity_state[t, b],
+                            term_cs_buf[t, b],
+                            [float(al[t, b]) for al in alphas_f],
+                        )
+                        buf.r_int[t, b] = r_val
+                        for ci_g, rv_g in enumerate(r_ch):
+                            r_ch_sum[ci_g] += rv_g
+                        if done_arr[t, b]:
+                            ep_nov.reset_env(gid)
+                            nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
+                            ep_nov.seed_one(gid, nxt_cs)
+                rint_proc_mean = float(r_ch_sum[0] / max(T * B_TRAJ, 1))
+                rint_topo_mean = float(r_ch_sum[1] / max(T * B_TRAJ, 1)) if len(r_ch_sum) > 1 else 0.0
+            else:
+                delta_cs = np.linalg.norm(term_cs_buf - buf.curiosity_state, axis=-1)
+                changed_mask = (delta_cs > 1e-3).astype(np.float32)
+                with torch.no_grad():
+                    r_rnd_flat = rnd.compute_modulator(
+                        torch.as_tensor(term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
+                    ).cpu().numpy()
+                r_rnd = r_rnd_flat.reshape(T, B_TRAJ)
+                r_ep = np.zeros((T, B_TRAJ), dtype=np.float32)
+                for b, item in enumerate(collected):
+                    gid = int(item["env_id"])
+                    if gid not in seeded_envs:
+                        ep_nov.score_and_add_one(gid, buf.curiosity_state[0, b])
+                        seeded_envs.add(gid)
+                    for t in range(T):
+                        if changed_mask[t, b] > 0.5:
+                            r_ep[t, b] = ep_nov.score_and_add_one(gid, term_cs_buf[t, b])
+                        if done_arr[t, b]:
+                            ep_nov.reset_env(gid)
+                            nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
+                            ep_nov.score_and_add_one(gid, nxt_cs)
+                buf.r_int = np.clip(r_ep * r_rnd * changed_mask, 0.0, 5.0)
 
             # 3b. Re-evaluate V(s) with the CURRENT learner critic (async rollouts carry values from a critic up to
             #     max_policy_lag versions old; last/final bootstrap values below already use the learner critic,
@@ -1437,7 +1648,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
                 flat_n = T * B_TRAJ
                 ego_f = buf.ego_grid.reshape(flat_n, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                ent_f = buf.entities.reshape(flat_n, 2, MAX_ENT, D_ENT)
+                ent_f = buf.entities.reshape(flat_n, 2, MAX_ENT, d_ent)
                 em_f = buf.entity_mask.reshape(flat_n, 2, MAX_ENT)
                 g_f = buf.globals_vec.reshape(flat_n, 2, D_GLOB)
                 v_ext_new = np.empty((flat_n,), dtype=np.float32)
@@ -1486,9 +1697,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 lam=float(p_cfg.get("gae_lambda_ext", p_cfg.get("gae_lambda", 0.95))),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
-            # Intrinsic stream is NON-episodic (Burda et al. 2018 RND): never cut at episode boundaries.
+            int_term = buf.terminated if episodic_int else np.zeros_like(buf.terminated)
+            int_trunc = buf.truncated if episodic_int else np.zeros_like(buf.truncated)
             adv_int, ret_int = compute_gae_vec_exact(
-                buf.r_int, buf.v_int, last_vi_np, np.zeros_like(buf.terminated), np.zeros_like(buf.truncated), buf.final_v_int,
+                buf.r_int, buf.v_int, last_vi_np, int_term, int_trunc, buf.final_v_int,
                 gamma=float(p_cfg.get("gamma_int", 0.99)), lam=float(p_cfg.get("gae_lambda", 0.95)),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
@@ -1507,13 +1719,20 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             # PopArt statistics are updated on EVERY batch (skipping reward-free batches biased mu/sigma).
             agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
             agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
-            rnd_train_arr = term_cs_buf[changed_mask > 0.5]
-            if rnd_train_arr.shape[0] < 32:
-                rnd_train_arr = term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM)
-            rnd_loss = rnd.update_predictor(
-                torch.as_tensor(rnd_train_arr, device=device),
-                update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
-            )
+            if factored_cur:
+                rnd_loss = rnd.update_predictors(
+                    torch.as_tensor(term_cs_buf, device=device),
+                    chg_masks_f,
+                    update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
+                )
+            else:
+                rnd_train_arr = term_cs_buf[changed_mask > 0.5]
+                if rnd_train_arr.shape[0] < 32:
+                    rnd_train_arr = term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM)
+                rnd_loss = rnd.update_predictor(
+                    torch.as_tensor(rnd_train_arr, device=device),
+                    update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
+                )
 
             traj_scenes = [str(it.get("scene", "")) for it in collected]
             ent_c_start = float(p_cfg.get("ent_coef_start", 0.015))
@@ -1529,6 +1748,12 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             ent_coef = float(np.mean(ent_coefs_b)) if ent_coefs_b.size > 0 else float(ent_coef)
             int_c_start = float(c_cfg.get("int_coef_start", 0.35))
             int_c_end = float(c_cfg.get("int_coef_end", 0.04))
+            ext_sig = float(agent.critic.v_ext_head.sigma.item())
+            int_sig = float(agent.critic.v_int_head.sigma.item())
+            adv_ext_rms.update(adv_ext)
+            adv_int_rms.update(adv_int)
+            eff_ext_scale = adv_ext_rms.effective_scale(ext_sig, ev_floor_frac) if ev_debiased_adv else ext_sig
+            eff_int_scale = adv_int_rms.effective_scale(int_sig, ev_floor_frac) if ev_debiased_adv else int_sig
             adv_comb, betas_b = combine_advantages_scaled(
                 adv_ext=adv_ext,
                 adv_int=adv_int,
@@ -1537,9 +1762,12 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 int_coef_start=int_c_start,
                 int_coef_end=int_c_end,
                 fallback_int_coef=int_coef,
-                ext_scale=float(agent.critic.v_ext_head.sigma.item()),
-                int_scale=float(agent.critic.v_int_head.sigma.item()),
+                ext_scale=eff_ext_scale,
+                int_scale=eff_int_scale,
             )
+            rms_ae_scaled = float(np.sqrt(np.mean(np.square(adv_ext.astype(np.float64) / max(eff_ext_scale, 1e-3)))))
+            rms_ai_scaled = float(np.sqrt(np.mean(np.square((betas_b[None, :] * adv_int).astype(np.float64) / max(eff_int_scale, 1e-3)))))
+            beta_eff_ratio = rms_ai_scaled / max(rms_ae_scaled, 1e-6)
             adv_abs_gt2 = float(np.mean(np.abs(adv_comb) > 2.0))
             rint_nz = float(np.mean(buf.r_int > 1e-5))
             int_dead_trajs = int(np.sum(buf.r_int.sum(axis=0) < 1e-5))
@@ -1554,12 +1782,20 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 cs_b = buf.curiosity_state[:, b]
                 _acc_scene(sc_b, "trajs", 1.0)
                 _acc_scene(sc_b, "steps", float(T))
-                _acc_scene(sc_b, "cook_steps", float(np.sum(cs_b[:, 32] > 0.01)))
-                _acc_scene(sc_b, "done_pot_steps", float(np.sum(cs_b[:, 35] > 0.01)))
-                _acc_scene(sc_b, "cpl_steps", float(np.sum(cs_b[:, 45] > 0.01)))
-                _acc_scene(sc_b, "pl2_steps", float(np.sum((cs_b[:, 38] > 0.01) | (cs_b[:, 39] > 0.01))))
-                _acc_scene(sc_b, "pl3_steps", float(np.sum(cs_b[:, 39] > 0.01)))
-                _acc_scene(sc_b, "plat_steps", float(np.sum((cs_b[:, 46] > 0.01) | (cs_b[:, 47] > 0.01))))
+                if obs_version == "v414":
+                    _acc_scene(sc_b, "cook_steps", float(np.sum(cs_b[:, 4] > 0.01)))
+                    _acc_scene(sc_b, "done_pot_steps", float(np.sum((cs_b[:, 8] > 0.01) | (cs_b[:, 13] > 0.01))))
+                    _acc_scene(sc_b, "cpl_steps", float(np.sum(cs_b[:, 21] > 0.01)))
+                    _acc_scene(sc_b, "pl2_steps", float(np.sum((cs_b[:, 19] > 0.01) | (cs_b[:, 20] > 0.01))))
+                    _acc_scene(sc_b, "pl3_steps", float(np.sum(cs_b[:, 20] > 0.01)))
+                    _acc_scene(sc_b, "plat_steps", float(np.sum(np.any(cs_b[:, 32:46] > 0.01, axis=-1))))
+                else:
+                    _acc_scene(sc_b, "cook_steps", float(np.sum(cs_b[:, 32] > 0.01)))
+                    _acc_scene(sc_b, "done_pot_steps", float(np.sum(cs_b[:, 35] > 0.01)))
+                    _acc_scene(sc_b, "cpl_steps", float(np.sum(cs_b[:, 45] > 0.01)))
+                    _acc_scene(sc_b, "pl2_steps", float(np.sum((cs_b[:, 38] > 0.01) | (cs_b[:, 39] > 0.01))))
+                    _acc_scene(sc_b, "pl3_steps", float(np.sum(cs_b[:, 39] > 0.01)))
+                    _acc_scene(sc_b, "plat_steps", float(np.sum((cs_b[:, 46] > 0.01) | (cs_b[:, 47] > 0.01))))
                 _acc_scene(sc_b, "stalled", float(item.get("stalled", 0)))
                 _acc_scene(sc_b, "moving", float(item.get("moving", 0)))
                 _acc_scene(sc_b, "falls", float(item.get("falls", 0)))
@@ -1613,7 +1849,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
                         lg_p, _, _ = agent.actor.forward_seq(
                             c_ego[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
-                            c_ent[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ENT, D_ENT),
+                            c_ent[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ENT, d_ent),
                             c_em[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ENT),
                             c_g[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, D_GLOB),
                             c_h0[idx].reshape(1, Bp * 2, agent.hidden_dim),
@@ -1646,7 +1882,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     BL = B * chunk_len
 
                     mb_ego = c_ego[mb].transpose(1, 2).reshape(B * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT, D_ENT)
+                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT, d_ent)
                     mb_em = c_em[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT)
                     mb_g = c_g[mb].transpose(1, 2).reshape(B * 2, chunk_len, D_GLOB)
                     mb_am = c_am[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ACTIONS)
@@ -1658,7 +1894,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
                     cr_ego0 = c_ego[mb, :, 0].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
                     cr_ego1 = c_ego[mb, :, 1].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, MAX_ENT, D_ENT)
+                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, MAX_ENT, d_ent)
                     cr_em0 = c_em[mb, :, 0].reshape(BL, MAX_ENT)
                     cr_g0 = c_g[mb, :, 0].reshape(BL, D_GLOB)
                     cr_g1 = c_g[mb, :, 1].reshape(BL, D_GLOB)
@@ -1755,9 +1991,14 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
             held_pct = 100.0 * float(np.mean(np.any(buf.globals_vec[..., 29] > 0.5, axis=-1)))
-            chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
-            pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
-            plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
+            if obs_version == "v414":
+                chop_pct = 100.0 * float(np.mean(cs_flat[:, 1] > 0.01))
+                pot_pct = 100.0 * float(np.mean(cs_flat[:, 4] > 0.01))
+                plate_pct = 100.0 * float(np.mean(cs_flat[:, 16] > 0.01))
+            else:
+                chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
+                pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
+                plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
             chg_pct = 100.0 * (changed_sum / max(changed_cnt, 1))
             tot_ops = max(int(op_counts.sum()), 1)
             op_pcts = (100.0 * op_counts / tot_ops).round(0).astype(int)
@@ -1796,6 +2037,11 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "cd_masked": round(float(sum(float(it.get("cdmask", 0.0)) for it in collected)) / float(T * B_TRAJ), 4),
                 "ext_sigma": round(float(agent.critic.v_ext_head.sigma.item()), 4),
                 "int_sigma": round(float(agent.critic.v_int_head.sigma.item()), 4),
+                "eff_ext_scale": round(float(eff_ext_scale), 4),
+                "eff_int_scale": round(float(eff_int_scale), 4),
+                "beta_eff_ratio": round(float(beta_eff_ratio), 4),
+                "rint_proc": round(float(rint_proc_mean), 4),
+                "rint_topo": round(float(rint_topo_mean), 4),
                 "infer_batch": round(infer_b_mean, 1),
                 "q_ready": q_ready,
                 "score_50": round(float(np.mean(recent_scores[-50:])) if recent_scores else 0.0, 1),
@@ -1883,6 +2129,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     "model": agent.state_dict(),
                     "rnd": rnd.state_dict(),
                     "plr": plr.state_dict() if plr is not None else None,
+                    "adv_ext_rms": adv_ext_rms.state_dict(),
+                    "adv_int_rms": adv_int_rms.state_dict(),
                     "update": upd,
                     "global_steps": global_steps,
                     "cfg": cfg,
@@ -1902,6 +2150,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "model": agent.state_dict(),
                 "rnd": rnd.state_dict(),
                 "plr": plr.state_dict() if plr is not None else None,
+                "adv_ext_rms": adv_ext_rms.state_dict(),
+                "adv_int_rms": adv_int_rms.state_dict(),
                 "update": upd if "upd" in locals() else start_upd - 1,
                 "global_steps": global_steps,
                 "cfg": cfg,

@@ -11,7 +11,7 @@ Strictly follows Hands-on Modern RL Ch 12.1 (Burda et al. 2018 RND + Badia et al
 from __future__ import annotations
 
 import math
-from typing import Tuple
+from typing import List, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
@@ -285,3 +285,120 @@ class RNDModule(nn.Module):
         nn.utils.clip_grad_norm_(self.predictor.parameters(), 1.0)
         self.optimizer.step()
         return float(loss.item())
+
+
+class FactoredRNDModule(nn.Module):
+    """Additively factored multi-channel RND (v4.14): independent target/predictor/stats per orthogonal subspace."""
+
+    def __init__(
+        self,
+        slices: Sequence[Tuple[int, int]] = ((0, 32), (32, 48)),
+        weights: Sequence[float] = (1.0, 1.0),
+        feat_dim: int = 128,
+        lr: float = 3e-4,
+        min_rms: float = 0.25,
+    ):
+        super().__init__()
+        self.slices: Tuple[Tuple[int, int], ...] = tuple((int(s), int(e)) for s, e in slices)
+        self.weights: Tuple[float, ...] = tuple(float(w) for w in weights)
+        assert len(self.slices) == len(self.weights) and len(self.slices) >= 1
+        sub_feat = max(32, int(feat_dim) // len(self.slices))
+        self.channels = nn.ModuleList([
+            RNDModule(in_dim=e - s, feat_dim=sub_feat, lr=lr, min_rms=min_rms)
+            for s, e in self.slices
+        ])
+
+    @torch.no_grad()
+    def warmup_stats(self, z: torch.Tensor) -> None:
+        for (s, e), ch in zip(self.slices, self.channels):
+            ch.warmup_stats(z[..., s:e])
+
+    @torch.no_grad()
+    def compute_modulators(self, z: torch.Tensor) -> List[torch.Tensor]:
+        return [ch.compute_modulator(z[..., s:e]) for (s, e), ch in zip(self.slices, self.channels)]
+
+    def update_predictors(
+        self,
+        z_after: torch.Tensor,
+        changed_masks: Sequence[np.ndarray],
+        update_proportion: float = 0.25,
+    ) -> float:
+        losses: List[float] = []
+        flat_z = z_after.reshape(-1, z_after.shape[-1])
+        for idx, ((s, e), ch) in enumerate(zip(self.slices, self.channels)):
+            sub = flat_z[:, s:e]
+            m = np.asarray(changed_masks[idx]).reshape(-1) > 0.5
+            if int(m.sum()) >= 16:
+                sub_train = sub[torch.as_tensor(m, device=sub.device)]
+            else:
+                sub_train = sub
+            losses.append(ch.update_predictor(sub_train, update_proportion=update_proportion))
+        return float(sum(losses) / max(len(losses), 1))
+
+
+class FactoredEpisodicNoveltyTracker:
+    """Additively factored per-channel episodic kNN memory (zero Cartesian cross-subspace state resurrection).
+
+    Each channel `g` maintains an independent `_seen` hash set & kNN ring buffer over its own subspace
+    `z[s_g : e_g]`. Advancing channel `g'` (e.g. topology) NEVER alters channel `g`'s hash keys, so
+    previously exhausted states in `g` cannot be resurrected (total harvestable novelty <= sum |Z_g|
+    instead of prod |Z_g|).
+    """
+
+    def __init__(
+        self,
+        num_envs: int,
+        slices: Sequence[Tuple[int, int]] = ((0, 32), (32, 48)),
+        weights: Sequence[float] = (1.0, 1.0),
+        capacity: int = 128,
+        k: int = 5,
+        c: float = 0.05,
+        revisit_tol: float = 1e-4,
+    ):
+        self.slices: Tuple[Tuple[int, int], ...] = tuple((int(s), int(e)) for s, e in slices)
+        self.weights: Tuple[float, ...] = tuple(float(w) for w in weights)
+        assert len(self.slices) == len(self.weights) and len(self.slices) >= 1
+        self.trackers = [
+            EpisodicNoveltyTracker(
+                num_envs=num_envs, state_dim=e - s, capacity=capacity, k=k, c=c, revisit_tol=revisit_tol
+            )
+            for s, e in self.slices
+        ]
+
+    def reset_env(self, env_idx: int) -> None:
+        for tr in self.trackers:
+            tr.reset_env(env_idx)
+
+    def reset_all(self) -> None:
+        for tr in self.trackers:
+            tr.reset_all()
+
+    def seed_one(self, env_idx: int, z: np.ndarray) -> None:
+        for (s, e), tr in zip(self.slices, self.trackers):
+            tr.score_and_add_one(env_idx, z[s:e])
+
+    def seed_batch(self, z_batch: np.ndarray) -> None:
+        for (s, e), tr in zip(self.slices, self.trackers):
+            tr.score_and_add(z_batch[:, s:e])
+
+    def score_transition_one(
+        self,
+        env_idx: int,
+        z_before: np.ndarray,
+        z_after: np.ndarray,
+        alphas: Sequence[float],
+        delta_tol: float = 1e-3,
+    ) -> Tuple[float, List[float]]:
+        """Score one transition across all additive channels; returns `(r_int_clipped, per_channel_rewards)`."""
+        per_ch: List[float] = []
+        tot = 0.0
+        for (s, e), w, tr, al in zip(self.slices, self.weights, self.trackers, alphas):
+            zb = z_before[s:e]
+            za = z_after[s:e]
+            if float(np.linalg.norm(za - zb)) > delta_tol:
+                r_g = w * tr.score_and_add_one(env_idx, za) * float(al)
+            else:
+                r_g = 0.0
+            per_ch.append(float(r_g))
+            tot += r_g
+        return float(np.clip(tot, 0.0, 5.0)), per_ch

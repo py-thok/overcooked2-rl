@@ -20,12 +20,20 @@ import torch.nn.functional as F
 
 from oc2_rl.real_native.native_obs import (
     D_ENT,
+    D_ENT_V414,
     D_GLOB,
     EGO_GRID_C,
     MAX_ACTIONS,
     MAX_ENT,
+    MAX_ING_SLOTS,
+    NUM_COOK_STEPS,
     NUM_ENTITY_SKILLS,
     NUM_ESCAPE_ACTIONS,
+    V414_SLOT_CHOP_OFF,
+    V414_SLOT_OFFSET,
+    V414_SLOT_QTY_OFF,
+    V414_SLOT_STG1_OFF,
+    V414_SLOT_STG2_OFF,
 )
 
 
@@ -164,24 +172,160 @@ class PreLNTransformerBlock(nn.Module):
         _ortho_init(self.out_proj, gain=self._resid_scale)
         _ortho_init(self.ffn[2], gain=self._resid_scale)
 
-    def forward(self, x: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        key_padding_mask: torch.Tensor,
+        attn_bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         N, K, D = x.shape
         h = self.ln1(x)
         q = self.q_norm(self.q_proj(h).view(N, K, self.n_heads, self.head_dim)).transpose(1, 2)
         k = self.k_norm(self.k_proj(h).view(N, K, self.n_heads, self.head_dim)).transpose(1, 2)
         v = self.v_proj(h).view(N, K, self.n_heads, self.head_dim).transpose(1, 2)
         q = q * self.attn_scale.clamp(0.5, 3.0).to(q.dtype)
-        # key_padding_mask is True for padded tokens (col 0 is always valid); SDPA bool mask uses True=attend.
+        # key_padding_mask is True for padded tokens (col 0 is always valid).
+        if attn_bias is None:
+            sdpa_mask: torch.Tensor = ~key_padding_mask[:, None, None, :]
+        else:
+            sdpa_mask = attn_bias.to(q.dtype).masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
         attn_out = F.scaled_dot_product_attention(
             q,
             k,
             v,
-            attn_mask=~key_padding_mask[:, None, None, :],
+            attn_mask=sdpa_mask,
             scale=1.0 / math.sqrt(self.head_dim),
         ).transpose(1, 2).reshape(N, K, D)
         x = x + self.out_proj(attn_out)
         x = x + self.ffn(self.ln2(x))
         return x
+
+
+PAIR_EDGE_DIM = 18
+
+
+class ThermometerPairwiseKernel(nn.Module):
+    """Parameter-free, strictly (S_K x S_N x D4)-invariant pairwise multiset metric kernel (v4.14).
+
+    Applies thermometer lifting T(u)_{k,r} = I[u_k >= r] (r=1..3) to the lossless per-slot tensor
+    `entities[..., 72:184]` and computes exact intersection, directed excess, directed deficit, and
+    set-inclusion/equality indicators for ALL entity pairs (i, j) with i != j via 4 batched GEMMs.
+    """
+
+    def __init__(self, max_ent: int = MAX_ENT):
+        super().__init__()
+        self.register_buffer("qty_thresh", torch.tensor([0.5, 1.5, 2.5], dtype=torch.float32))
+        not_self = 1.0 - torch.eye(max_ent, dtype=torch.float32)
+        self.register_buffer("not_self", not_self.unsqueeze(0))  # (1, K, K)
+
+    def forward(self, entities: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+        """Return strictly S_K-invariant pairwise edge features E of shape (N, K, K, 18) in fp32."""
+        N, K, _ = entities.shape
+        vf = valid_mask.unsqueeze(-1).float()  # (N, K, 1)
+
+        qty = entities[..., V414_SLOT_QTY_OFF : V414_SLOT_QTY_OFF + MAX_ING_SLOTS].float()
+        t_qty = (qty.unsqueeze(-1) >= self.qty_thresh).float().reshape(N, K, MAX_ING_SLOTS * 3) * vf
+        b_chop = (entities[..., V414_SLOT_CHOP_OFF : V414_SLOT_CHOP_OFF + MAX_ING_SLOTS].float() > 0.5).float() * vf
+        b_stg1 = (entities[..., V414_SLOT_STG1_OFF : V414_SLOT_STG1_OFF + MAX_ING_SLOTS * NUM_COOK_STEPS].float() > 0.5).float() * vf
+        b_stg2 = (entities[..., V414_SLOT_STG2_OFF : V414_SLOT_STG2_OFF + MAX_ING_SLOTS * NUM_COOK_STEPS].float() > 0.5).float() * vf
+
+        g_qty = torch.bmm(t_qty, t_qty.transpose(1, 2))
+        g_chop = torch.bmm(b_chop, b_chop.transpose(1, 2))
+        g_stg1 = torch.bmm(b_stg1, b_stg1.transpose(1, 2))
+        g_stg2 = torch.bmm(b_stg2, b_stg2.transpose(1, 2))
+
+        s_qty = t_qty.sum(dim=-1)
+        s_chop = b_chop.sum(dim=-1)
+        s_stg1 = b_stg1.sum(dim=-1)
+        s_stg2 = b_stg2.sum(dim=-1)
+
+        not_self = self.not_self[:, :K, :K]
+        pair_gate = ((s_qty.unsqueeze(2) > 0.5) & (s_qty.unsqueeze(1) > 0.5)).float() * not_self
+
+        feats = []
+        tot_exc = torch.zeros_like(g_qty)
+        tot_def = torch.zeros_like(g_qty)
+        for g_m, s_m in ((g_qty, s_qty), (g_chop, s_chop), (g_stg1, s_stg1), (g_stg2, s_stg2)):
+            exc = (s_m.unsqueeze(2) - g_m).clamp_min(0.0)
+            dfc = (s_m.unsqueeze(1) - g_m).clamp_min(0.0)
+            tot_exc = tot_exc + exc
+            tot_def = tot_def + dfc
+            feats.append((g_m * 0.25).clamp(0.0, 2.0) * pair_gate)
+            feats.append((exc * 0.25).clamp(0.0, 2.0) * pair_gate)
+            feats.append((dfc * 0.25).clamp(0.0, 2.0) * pair_gate)
+            feats.append((exc < 0.5).float() * pair_gate)
+
+        full_subset = (tot_exc < 0.5).float() * pair_gate
+        full_match = ((tot_exc < 0.5) & (tot_def < 0.5)).float() * pair_gate
+        feats.append(full_subset)
+        feats.append(full_match)
+        return torch.stack(feats, dim=-1)  # (N, K, K, 18)
+
+
+class RelationalPairModule(nn.Module):
+    """Strictly S_K-invariant relational edge-value readout + bounded Transformer attention bias (zero Dropout)."""
+
+    def __init__(self, d_model: int, n_heads: int, n_layers: int = 4, rel_heads: int = 4, d_edge: int = 16):
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.rel_heads = rel_heads
+        self.d_edge = d_edge
+        self._resid_scale = 1.0 / math.sqrt(2.0 * max(int(n_layers), 1))
+
+        self.ln_h = nn.LayerNorm(d_model)
+        self.bias_proj = nn.Sequential(
+            nn.Linear(PAIR_EDGE_DIM, d_edge),
+            nn.GELU(),
+            nn.Linear(d_edge, n_heads),
+        )
+        self.ev_proj = nn.Linear(PAIR_EDGE_DIM, d_edge)
+        self.ev_max_proj = nn.Linear(PAIR_EDGE_DIM, d_edge)
+        self.sender_gate = nn.Linear(d_model, d_edge)
+
+        self.rq_proj = nn.Linear(d_model, rel_heads * d_edge)
+        self.rk_proj = nn.Linear(d_model, rel_heads * d_edge)
+        self.rq_norm = nn.LayerNorm(d_edge, elementwise_affine=False)
+        self.rk_norm = nn.LayerNorm(d_edge, elementwise_affine=False)
+        self.rel_scale = nn.Parameter(torch.full((1, rel_heads, 1, 1), 1.5))
+        self.rel_bias = nn.Linear(PAIR_EDGE_DIM, rel_heads)
+
+        self.out_proj = nn.Linear(rel_heads * d_edge + d_edge, d_model)
+
+    def init_residual_projections(self) -> None:
+        _ortho_init(self.out_proj, gain=self._resid_scale)
+        _ortho_init(self.bias_proj[2], gain=0.25)
+
+    def forward(
+        self,
+        h: torch.Tensor,         # (N, K, d_model)
+        pad_mask: torch.Tensor,  # (N, K) True=padded
+        edges: torch.Tensor,     # (N, K, K, 18)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        N, K, _ = h.shape
+        e_in = edges.to(h.dtype)
+        # Bounded per-head attention bias for downstream Transformer blocks
+        raw_bias = self.bias_proj(e_in).permute(0, 3, 1, 2)  # (N, n_heads, K, K)
+        attn_bias = 8.0 * torch.tanh(raw_bias / 8.0)
+
+        hn = self.ln_h(h)
+        ev = F.gelu(self.ev_proj(e_in))  # (N, K, K, d_edge)
+        rq = self.rq_norm(self.rq_proj(hn).view(N, K, self.rel_heads, self.d_edge)).transpose(1, 2)
+        rk = self.rk_norm(self.rk_proj(hn).view(N, K, self.rel_heads, self.d_edge)).transpose(1, 2)
+        r_sc = self.rel_scale.clamp(0.5, 3.0).to(rq.dtype) / math.sqrt(self.d_edge)
+        r_logits = torch.matmul(rq, rk.transpose(-2, -1)) * r_sc + self.rel_bias(e_in).permute(0, 3, 1, 2)
+        r_logits_f = r_logits.float().masked_fill(pad_mask[:, None, None, :], -1e9)
+        alpha = torch.softmax(r_logits_f, dim=-1).to(ev.dtype)  # (N, rel_heads, K, K)
+        rel_mean = torch.einsum("nrij,nijd->nird", alpha, ev).reshape(N, K, self.rel_heads * self.d_edge)
+
+        # Existential max readout over distinct valid entities j (exact exists_j aggregator)
+        sg = torch.sigmoid(self.sender_gate(hn))  # (N, K, d_edge)
+        valid_k = (~pad_mask).to(ev.dtype)[:, None, :, None]
+        ev_pos = F.relu(self.ev_max_proj(e_in))
+        rel_max = (ev_pos * sg.unsqueeze(1) * valid_k).amax(dim=2)  # (N, K, d_edge)
+
+        h = h + self.out_proj(torch.cat([rel_mean, rel_max], dim=-1))
+        return h, attn_bias
 
 
 class NativeV4PointerActor(nn.Module):
@@ -194,11 +338,14 @@ class NativeV4PointerActor(nn.Module):
         n_layers: int = 4,
         hidden_dim: int = 256,
         logit_softcap: float = 15.0,
+        sk_equivariant: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
         self.hidden_dim = hidden_dim
         self.logit_softcap = float(logit_softcap)
+        self.sk_equivariant = bool(sk_equivariant)
+        self.d_ent_in = D_ENT_V414 if self.sk_equivariant else D_ENT
 
         self.cnn = EgoTerrainResNet(EGO_GRID_C, out_dim=d_model)
         self.ent_proj = nn.Sequential(
@@ -207,6 +354,8 @@ class NativeV4PointerActor(nn.Module):
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
+        self.pair_kernel = ThermometerPairwiseKernel(MAX_ENT) if self.sk_equivariant else None
+        self.pair_rel = RelationalPairModule(d_model, n_heads, n_layers=n_layers) if self.sk_equivariant else None
         self.glob_proj = nn.Sequential(
             nn.Linear(D_GLOB, d_model),
             nn.LayerNorm(d_model),
@@ -243,6 +392,8 @@ class NativeV4PointerActor(nn.Module):
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
         for blk in self.blocks:
             blk.init_residual_projections()
+        if self.pair_rel is not None:
+            self.pair_rel.init_residual_projections()
         _ortho_init(self.skill_queries, gain=0.5)
         _ortho_init(self.ent_skill_bias, gain=0.01)
         _ortho_init(self.escape_head, gain=0.01)
@@ -250,19 +401,23 @@ class NativeV4PointerActor(nn.Module):
     def encode_frame(
         self,
         ego_grid: torch.Tensor,     # (N, C, 9, 9)
-        entities: torch.Tensor,     # (N, K, D_ENT)
+        entities: torch.Tensor,     # (N, K, D_ENT or D_ENT_V414)
         entity_mask: torch.Tensor,  # (N, K) True=valid
         globals_vec: torch.Tensor,  # (N, D_GLOB)
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         cnn_feat = self.cnn(ego_grid)
-        h = self.ent_proj(entities)
+        h = self.ent_proj(entities[..., :D_ENT])
         g = self.glob_proj(globals_vec)
 
         valid = entity_mask.clone()
         valid[:, 0] = True
         pad_mask = ~valid
+        attn_bias: Optional[torch.Tensor] = None
+        if self.pair_kernel is not None and self.pair_rel is not None:
+            edges = self.pair_kernel(entities, valid)
+            h, attn_bias = self.pair_rel(h, pad_mask, edges)
         for blk in self.blocks:
-            h = blk(h, key_padding_mask=pad_mask)
+            h = blk(h, key_padding_mask=pad_mask, attn_bias=attn_bias)
         h = self.final_ln(h)  # (N, K, d)
 
         q = self.pool_q_norm(self.pool_q(g)).unsqueeze(1)
@@ -287,11 +442,11 @@ class NativeV4PointerActor(nn.Module):
         h_in: torch.Tensor,         # (1, B, hidden_dim)
         resets: Optional[torch.Tensor] = None,  # (B, L) float 1.0 where episode reset BEFORE step t
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        B, L, K, _ = entities.shape
+        B, L, K, De = entities.shape
         M = B * L
         feat_flat, h_ent_flat = self.encode_frame(
             ego_grid.reshape(M, *ego_grid.shape[2:]),
-            entities.reshape(M, K, D_ENT),
+            entities.reshape(M, K, De),
             entity_mask.reshape(M, K),
             globals_vec.reshape(M, D_GLOB),
         )
@@ -340,15 +495,20 @@ class NativeV4IndependentDualCritic(nn.Module):
         n_heads: int = 4,
         n_layers: int = 2,
         hidden_dim: int = 256,
+        sk_equivariant: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
+        self.sk_equivariant = bool(sk_equivariant)
+        self.d_ent_in = D_ENT_V414 if self.sk_equivariant else D_ENT
         self.cnn = EgoTerrainResNet(EGO_GRID_C, out_dim=d_model // 2)
         self.ent_proj = nn.Sequential(
             nn.Linear(D_ENT, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
+        self.pair_kernel = ThermometerPairwiseKernel(MAX_ENT) if self.sk_equivariant else None
+        self.pair_rel = RelationalPairModule(d_model, n_heads, n_layers=n_layers, rel_heads=4, d_edge=16) if self.sk_equivariant else None
         self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads, n_layers=n_layers) for _ in range(n_layers)])
         self.final_ln = nn.LayerNorm(d_model)
         self.pool1 = nn.Linear(d_model, 1)
@@ -369,6 +529,8 @@ class NativeV4IndependentDualCritic(nn.Module):
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
         for blk in self.blocks:
             blk.init_residual_projections()
+        if self.pair_rel is not None:
+            self.pair_rel.init_residual_projections()
 
     def _attn_pool(self, h: torch.Tensor, pad_mask: torch.Tensor, scorer: nn.Linear) -> torch.Tensor:
         w = scorer(h).squeeze(-1).float()
@@ -381,19 +543,23 @@ class NativeV4IndependentDualCritic(nn.Module):
         self,
         ego0: torch.Tensor,        # (N, C, 9, 9)
         ego1: torch.Tensor,        # (N, C, 9, 9)
-        ent0: torch.Tensor,        # (N, K, D_ENT)
+        ent0: torch.Tensor,        # (N, K, D_ENT or D_ENT_V414)
         emask0: torch.Tensor,      # (N, K) True=valid
         g0: torch.Tensor,          # (N, D_GLOB)
         g1: torch.Tensor,          # (N, D_GLOB)
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         c0 = self.cnn(ego0)
         c1 = self.cnn(ego1)
-        h = self.ent_proj(ent0)
+        h = self.ent_proj(ent0[..., :D_ENT])
         valid = emask0.clone()
         valid[:, 0] = True
         pad_mask = ~valid
+        attn_bias: Optional[torch.Tensor] = None
+        if self.pair_kernel is not None and self.pair_rel is not None:
+            edges = self.pair_kernel(ent0, valid)
+            h, attn_bias = self.pair_rel(h, pad_mask, edges)
         for blk in self.blocks:
-            h = blk(h, key_padding_mask=pad_mask)
+            h = blk(h, key_padding_mask=pad_mask, attn_bias=attn_bias)
         h = self.final_ln(h)
 
         p0_tok = h[:, 0, :]
@@ -417,13 +583,18 @@ class NativeRealMAPPOAgent(nn.Module):
         critic_layers: int = 2,
         hidden_dim: int = 256,
         logit_softcap: float = 15.0,
+        sk_equivariant: bool = False,
     ):
         super().__init__()
+        self.sk_equivariant = bool(sk_equivariant)
+        self.d_ent_in = D_ENT_V414 if self.sk_equivariant else D_ENT
         self.actor = NativeV4PointerActor(
-            d_model=d_model, n_heads=n_heads, n_layers=actor_layers, hidden_dim=hidden_dim, logit_softcap=logit_softcap
+            d_model=d_model, n_heads=n_heads, n_layers=actor_layers, hidden_dim=hidden_dim,
+            logit_softcap=logit_softcap, sk_equivariant=self.sk_equivariant,
         )
         self.critic = NativeV4IndependentDualCritic(
-            d_model=critic_d_model, n_heads=4, n_layers=critic_layers, hidden_dim=hidden_dim
+            d_model=critic_d_model, n_heads=4, n_layers=critic_layers, hidden_dim=hidden_dim,
+            sk_equivariant=self.sk_equivariant,
         )
         self.hidden_dim = hidden_dim
 

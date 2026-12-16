@@ -68,10 +68,21 @@ def canonical_ingredient_name(raw: Optional[str]) -> str:
     }
     return aliases.get(s, s)
 
-# Entity & Observation dimensions (v4.1)
+# Entity & Observation dimensions (v4.1 / v4.13 / v4.14)
 MAX_ENT = 96
 D_ENT = 72               # v4.13: +8 teammate/self intent dims (64..71), see apply_intent_features()
 D_ENT_V412 = 64          # pre-v4.13 checkpoints (zero-padded on warm start)
+NUM_COOK_STEPS = 6       # Pot, FryingPan, Oven, DeepFatFryer, Steamer, Mixer
+V414_SLOT_QTY_MAX = 3
+V414_SLOT_OFFSET = 72    # v4.14 lossless per-slot tensor [72..183]: qty(8) + chop(8) + stg1(48) + stg2(48)
+V414_SLOT_QTY_OFF = 72
+V414_SLOT_CHOP_OFF = 80
+V414_SLOT_STG1_OFF = 88
+V414_SLOT_STG2_OFF = 136
+V414_SLOT_DIM = 8 + 8 + 8 * NUM_COOK_STEPS * 2  # 112
+D_ENT_V414 = D_ENT + V414_SLOT_DIM              # 184
+V414_CUR_PROC_DIM = 32   # Channel 0: S_K x D4-invariant physical transformation subspace
+V414_CUR_TOPO_DIM = 16   # Channel 1: strictly monotonic physical topology subspace (32 + 16 = 48)
 D_GLOB = 32
 EGO_GRID_C = 10
 EGO_GRID_SZ = 9
@@ -80,6 +91,10 @@ NUM_ENTITY_SKILLS = 3       # 0=INTERACT, 1=WORK, 2=THROW_AT
 NUM_ESCAPE_ACTIONS = 9      # 0=WAIT, 1..8=RAW_MOVE (N, NE, E, SE, S, SW, W, NW)
 MAX_ACTIONS = MAX_ENT * NUM_ENTITY_SKILLS + NUM_ESCAPE_ACTIONS  # 297
 NATIVE_CURIOSITY_DIM = 48
+
+
+def ent_dim_for_version(obs_version: str = "v413") -> int:
+    return D_ENT_V414 if str(obs_version) == "v414" else D_ENT
 
 # Pure spatial nearest-K bounds for empty surfaces (Tier 3) & live fires (Tier 0)
 MAX_FIRES = 8
@@ -278,6 +293,74 @@ def _flatten_assembled_contents(
     return items, any_cooked, any_mixed, any_burned, cstep
 
 
+def _flatten_assembled_contents_v414(
+    nodes: Optional[List[Dict[str, Any]]]
+) -> Tuple[List[Tuple[str, bool, bool, bool, Tuple[str, ...]]], bool, bool, bool, str]:
+    """Lossless Unity AssembledDefinitionNode[] parser returning exact chronological completed steps per leaf.
+
+    Returns `(items, any_cooked, any_mixed, any_burned, outer_cstep)` where each item is
+    `(canonical_ing, cooked_ok, mixed_ok, burned, done_steps_chronological)` with `done_steps_chronological`
+    in inner-to-outer execution order (e.g. `('Mixer', 'Oven')` for baked cake, `('Pot',)` for boiled pasta),
+    matching `tuple(reversed(steps))` of `_flatten_recipe_tree`.
+    """
+    items: List[Tuple[str, bool, bool, bool, Tuple[str, ...]]] = []
+    any_cooked = False
+    any_mixed = False
+    any_burned = False
+    outer_cstep = ""
+
+    def _walk(
+        n: Optional[Dict[str, Any]],
+        in_cooked: bool,
+        in_mixed: bool,
+        in_burned: bool,
+        steps_outer: Tuple[str, ...],
+    ) -> None:
+        nonlocal any_cooked, any_mixed, any_burned, outer_cstep
+        if not n or not isinstance(n, dict):
+            return
+        k = str(n.get("kind") or "")
+        if k in ("ingredient", "item"):
+            nm = n.get("name")
+            if nm:
+                chron = tuple(reversed(steps_outer))
+                items.append((canonical_ingredient_name(str(nm)), in_cooked, in_mixed, in_burned, chron))
+            return
+        prog = str(n.get("progress") or "")
+        st = n.get("cooking_step")
+        cs = canonical_cook_step(str(st)) if st else ""
+        if cs:
+            outer_cstep = cs
+        c_here = in_cooked
+        m_here = in_mixed
+        b_here = in_burned
+        next_steps = steps_outer
+        if "Mixed" in k or cs == "Mixer":
+            if prog == "OverMixed":
+                b_here = True
+                any_burned = True
+            elif prog == "Mixed":
+                m_here = True
+                any_mixed = True
+                if "Mixer" not in next_steps:
+                    next_steps = next_steps + ("Mixer",)
+        elif "Cooked" in k:
+            if prog == "Burnt":
+                b_here = True
+                any_burned = True
+            elif prog == "Cooked":
+                c_here = True
+                any_cooked = True
+                if cs and cs not in next_steps:
+                    next_steps = next_steps + (cs,)
+        for ch in (n.get("children") or []):
+            _walk(ch, c_here, m_here, b_here, next_steps)
+
+    for item in (nodes or []):
+        _walk(item, False, False, False, ())
+    return items, any_cooked, any_mixed, any_burned, outer_cstep
+
+
 @dataclass
 class NativeObsV4:
     ego_grid: np.ndarray         # (EGO_GRID_C, 9, 9) float32
@@ -314,9 +397,17 @@ def decode_skill_action(
 
 
 class NativeObsBuilderV4:
-    """Zero-Static-Grid, Collision-Free Dynamic Observation & Pure-Physics Action Mask Builder (v4.1)."""
+    """Zero-Static-Grid, Collision-Free Dynamic Observation & Pure-Physics Action Mask Builder (v4.1 / v4.14)."""
 
-    def __init__(self, levelinfo_json: Dict[str, Any], fallback_stations_json: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        levelinfo_json: Dict[str, Any],
+        fallback_stations_json: Optional[Dict[str, Any]] = None,
+        obs_version: str = "v413",
+        slot_perm: Optional[Sequence[int]] = None,
+    ):
+        self.obs_version = str(obs_version)
+        self.d_ent = ent_dim_for_version(self.obs_version)
         self.scene = str(levelinfo_json.get("scene") or (fallback_stations_json or {}).get("scene") or "unknown")
         self.time_limit = max(float(levelinfo_json.get("time_limit", 180.0) or 180.0), 1.0)
         self.recipes_before_timer = int(levelinfo_json.get("recipes_before_timer_starts", 0) or 0)
@@ -338,10 +429,26 @@ class NativeObsBuilderV4:
         if fallback_stations_json:
             self._parse_fallback_stations(fallback_stations_json, raw_ings)
 
-        # Deterministic per-level anonymous IngSlot 0..7 (ZERO intra-level collisions across all 44 levels!)
+        if slot_perm is not None and len(slot_perm) == MAX_ING_SLOTS:
+            self._slot_perm = [int(x) % MAX_ING_SLOTS for x in slot_perm]
+        else:
+            self._slot_perm = list(range(MAX_ING_SLOTS))
+
+        # Deterministic (or episode-permuted under S_K) per-level anonymous IngSlot 0..7
         self.ing_slot: Dict[str, int] = {}
         for idx, name in enumerate(sorted(raw_ings)):
-            self.ing_slot[name] = idx % MAX_ING_SLOTS
+            self.ing_slot[name] = self._slot_perm[idx % MAX_ING_SLOTS]
+
+        # Monotonic per-episode topology trackers for v4.14 Channel-1 curiosity (reset per episode)
+        self.reset_episode_state()
+
+    def reset_episode_state(self) -> None:
+        """Reset monotonic per-episode physical topology trackers (used in v4.14 Channel-1 curiosity)."""
+        self._ever_on_dyn = np.zeros(4, dtype=np.float32)
+        self._ever_transferred = np.zeros(4, dtype=np.float32)
+        self._ever_dyn_moved = np.zeros(4, dtype=np.float32)
+        self._item_init_reach: Dict[Tuple[int, int], int] = {}
+        self._item_dyn_origin: Dict[Tuple[int, int], Tuple[float, float, float]] = {}
 
     def _parse_fallback_stations(self, stations_json: Dict[str, Any], raw_ings: set[str]) -> None:
         """Offline fallback when building observations from exported static data/levels/* JSONs in tests."""
@@ -434,7 +541,7 @@ class NativeObsBuilderV4:
             return -1
         slot = self.ing_slot.get(cn)
         if slot is None:
-            slot = len(self.ing_slot) % MAX_ING_SLOTS
+            slot = self._slot_perm[len(self.ing_slot) % MAX_ING_SLOTS]
             self.ing_slot[cn] = slot
         return slot
 
@@ -486,7 +593,10 @@ class NativeObsBuilderV4:
     ) -> List[NativeObsV4]:
         self._sync_dynamic_ing_props(state)
         stations, platforms = self._resolve_stations_and_platforms(state)
-        curiosity_vec = self._build_curiosity_state(state, stations, platforms)
+        if self.obs_version == "v414":
+            curiosity_vec = self._build_curiosity_state_v414(state, stations, platforms)
+        else:
+            curiosity_vec = self._build_curiosity_state(state, stations, platforms)
         return [
             self._build_one(
                 state, stations, platforms, 0,
@@ -699,6 +809,341 @@ class NativeObsBuilderV4:
             v[47] = min(float(erc[1] or 0.0) / 20.0, 2.0)
         return v
 
+    def _build_curiosity_state_v414(
+        self,
+        state: Dict[str, Any],
+        stations: List[Dict[str, Any]],
+        platforms: List[Dict[str, Any]],
+    ) -> np.ndarray:
+        """48-Dim Additively Factored, Strictly (D4 x S_K)-Invariant, Order-Free Curiosity State (v4.14).
+
+        Partitioned into TWO orthogonal subspaces hashed by SEPARATE EpisodicNoveltyTrackers & RND modules
+        (zero Cartesian product state resurrection!):
+          - Channel 0 [0..31]  (V414_CUR_PROC_DIM=32): S_K-invariant physical transformation subspace.
+              * Replaces 24-dim per-IngSlot counts with S_K-invariant (||u||_1, ||u||_0) multiset norms,
+                collapsing 125-state combinatorial mixer farming basins while preserving multi-ingredient progress.
+              * Reads `any_mixed` from `_flatten_assembled_contents_v414` so pouring finished batter into a
+                stage-2 cooker (OvenCakeTin / FryingPan / Steamer) advances cleanly instead of regressing to 0.
+              * Strictly ZERO access to `state['orders']`, clocks, positions, or fire counts (zero Noisy-TV).
+          - Channel 1 [32..47] (V414_CUR_TOPO_DIM=16): Strictly monotonic per-episode physical topology subspace.
+              * [32..33]: `ever_reach_core` (chef reachability expansion).
+              * [34..45]: 12 strictly non-decreasing binary indicators across 4 generic transformation levels
+                (0=worked, 1=processed utensil, 2=assembled plate, 3=assembled cooked/mixed):
+                  - [34..37]: `ever_on_dyn[l]`       (level-l item ever hosted on `host_is_dyn`)
+                  - [38..41]: `ever_transferred[l]`  (level-l item ever reachable/held by agent outside initial reach mask)
+                  - [42..45]: `ever_dyn_moved[l]`    (level-l item transported >=2.5m planar or >=1.5m vertical on dynamic host)
+              * Total changes in [34..45] are strictly <= 12 per episode (zero ping-pong, zero raw-item littering).
+        """
+        _ = platforms
+        v = np.zeros(NATIVE_CURIOSITY_DIM, dtype=np.float32)
+
+        board_xyz: List[Tuple[float, float, float]] = [
+            (float(s["pos"][0]), float(s["pos"][1]), float(s["pos"][2]))
+            for s in stations if s.get("kind") == "chopping_board" and s.get("pos") and len(s["pos"]) >= 3
+        ]
+        cooker_xyz: List[Tuple[float, float, float]] = [
+            (float(s["pos"][0]), float(s["pos"][1]), float(s["pos"][2]))
+            for s in stations if s.get("kind") == "cooker_station" and s.get("pos") and len(s["pos"]) >= 3
+        ]
+        dyn_station_ids: set[int] = {
+            int(s.get("id") or 0) for s in stations if s.get("is_dyn") and int(s.get("id") or 0) != 0
+        }
+        fire_ids: set[int] = {
+            int(fl.get("id") or 0) for fl in (state.get("fires") or []) if int(fl.get("id") or 0) != 0
+        }
+        players = state.get("players") or []
+        held_id_0 = int((players[0].get("held") or {}).get("id") or 0) if len(players) > 0 else 0
+        held_id_1 = int((players[1].get("held") or {}).get("id") or 0) if len(players) > 1 else 0
+
+        items = state.get("items") or []
+        n_raw_on_board = 0
+        work_prog_sum = 0.0
+        n_chopped_total = 0
+        chopped_distinct: set[str] = set()
+
+        n_in_pots_active = 0
+        n_ut_dist_sum = 0
+        max_ut_dist = 0
+        n_pots_multi = 0
+        mix_prog_sum = 0.0
+        cook_prog_sum = 0.0
+        n_mixed_done_ut = 0
+        n_mixed_in_stg2_ut = 0
+        n_mixed_on_stg2_cooker = 0
+        n_cooked_done_ut = 0
+        n_stg2_cooked_done_ut = 0
+        max_cooked_dist = 0
+
+        n_plated_ings = 0
+        n_plated_dist_sum = 0
+        max_plate_dist = 0
+        n_plates_1 = 0
+        n_plates_2 = 0
+        n_plates_3p = 0
+        n_plated_cooked_ings = 0
+        n_plated_stg2_ings = 0
+
+        def _update_topo(it_obj: Dict[str, Any], iid_v: int, levels: Tuple[int, ...]) -> None:
+            if not levels:
+                return
+            if iid_v != 0 and iid_v == held_id_0:
+                rmask = 1
+            elif iid_v != 0 and iid_v == held_id_1:
+                rmask = 2
+            elif "p_int" in it_obj:
+                rmask = int(it_obj["p_int"]) & 3
+            else:
+                rmask = 0
+            hid_v = int(it_obj.get("host_id") or 0)
+            on_dyn = bool(it_obj.get("host_is_dyn", False)) or (hid_v != 0 and hid_v in dyn_station_ids)
+            pos_v = it_obj.get("pos")
+            has_pos = bool(pos_v and len(pos_v) >= 3)
+            for lv in levels:
+                if iid_v != 0 and rmask != 0:
+                    key = (iid_v, lv)
+                    prev_rm = self._item_init_reach.get(key)
+                    if prev_rm is None:
+                        self._item_init_reach[key] = rmask
+                    elif (rmask & ~prev_rm) != 0:
+                        self._ever_transferred[lv] = 1.0
+                if on_dyn:
+                    self._ever_on_dyn[lv] = 1.0
+                    if iid_v != 0 and has_pos:
+                        px, py, pz = float(pos_v[0]), float(pos_v[1]), float(pos_v[2])
+                        key = (iid_v, lv)
+                        orig = self._item_dyn_origin.get(key)
+                        if orig is None:
+                            self._item_dyn_origin[key] = (px, py, pz)
+                        elif math.hypot(px - orig[0], pz - orig[2]) >= 2.5 or abs(py - orig[1]) >= 1.5:
+                            self._ever_dyn_moved[lv] = 1.0
+
+        for it in items:
+            k = str(it.get("kind", ""))
+            nm_l = str(it.get("name", "")).lower()
+            iid = int(it.get("id") or 0)
+            hid = int(it.get("host_id") or 0)
+            is_workable = bool(it.get("is_workable", False)) or (it.get("work_progress") is not None)
+            is_plate = k in ("plate", "clean_plate_stack", "dirty_plate_stack") or bool(it.get("is_plate", False)) or ("plate" in nm_l)
+            is_dirty = (k == "dirty_plate_stack") or bool(it.get("is_dirty_stack", False)) or ("dirty" in nm_l)
+            is_utensil = (not is_plate) and (not is_workable) and (
+                (k == "utensil") or bool(it.get("is_cookable_prep", False)) or ("cook_time" in it) or ("mix_time" in it)
+            )
+
+            if is_dirty:
+                continue
+            elif is_plate:
+                cnts = it.get("contents") or []
+                c_items, _, _, _, _ = _flatten_assembled_contents_v414(cnts)
+                clean_c = [x for x in c_items if not x[3]]
+                nc = len(clean_c) if c_items else len(cnts)
+                nd = len({x[0] for x in clean_c}) if clean_c else (1 if cnts else 0)
+                n_plated_ings += nc
+                n_plated_dist_sum += nd
+                if nd > max_plate_dist:
+                    max_plate_dist = nd
+                if nc == 1:
+                    n_plates_1 += 1
+                elif nc == 2:
+                    n_plates_2 += 1
+                elif nc >= 3:
+                    n_plates_3p += 1
+                has_ck_or_mx = False
+                for _, ic, im, _, _ in clean_c:
+                    if ic or im:
+                        n_plated_cooked_ings += 1
+                        has_ck_or_mx = True
+                    if ic and im:
+                        n_plated_stg2_ings += 1
+                if nc > 0:
+                    _update_topo(it, iid, (2, 3) if has_ck_or_mx else (2,))
+            elif is_utensil:
+                cnts = it.get("contents") or []
+                c_items, c_cooked, c_mixed, c_burned, _ = _flatten_assembled_contents_v414(cnts)
+                cp = float(it.get("cook_progress", 0.0) or 0.0)
+                ct = max(float(it.get("cook_time", 12.0) or 12.0), 1.0)
+                mp = float(it.get("mix_progress", 0.0) or 0.0)
+                mt = max(float(it.get("mix_time", 12.0) or 12.0), 1.0)
+                is_burnt = (
+                    bool(it.get("is_burning", False))
+                    or bool(it.get("is_overmixed", False))
+                    or bool(it.get("on_fire", False))
+                    or bool(it.get("host_on_fire", False))
+                    or (iid != 0 and iid in fire_ids)
+                    or (hid != 0 and hid in fire_ids)
+                    or c_burned
+                    or (cp > 2.0 * ct)
+                    or (mp > 2.0 * mt)
+                )
+                if not is_burnt:
+                    on_cooker = self._is_item_on_cooker(it, cooker_xyz)
+                    is_cooked_done = bool(it.get("is_cooked")) or c_cooked
+                    is_mixed_done = bool(it.get("is_mixed")) or c_mixed
+                    is_done_any = is_cooked_done or is_mixed_done
+                    has_started_cook = bool(cnts) and ((cp > 0.01) or (mp > 0.01))
+                    active_cook = on_cooker or is_done_any or has_started_cook
+                    clean_ut_items = [x for x in c_items if not x[3]]
+                    n_ing_ut = len(clean_ut_items) if clean_ut_items else len(cnts)
+                    n_dist_ut = len({x[0] for x in clean_ut_items}) if clean_ut_items else (1 if cnts else 0)
+                    is_stg2_container = ("cook_time" in it) and ("mix_time" not in it)
+                    if active_cook and n_ing_ut > 0:
+                        n_in_pots_active += n_ing_ut
+                        n_ut_dist_sum += n_dist_ut
+                        if n_dist_ut > max_ut_dist:
+                            max_ut_dist = n_dist_ut
+                        if n_dist_ut >= 2:
+                            n_pots_multi += 1
+                        cook_prog_sum += math.floor(min(max(cp, 0.0) / ct, 1.0) * 4.0) * 0.25
+                        mix_prog_sum += math.floor(min(max(mp, 0.0) / mt, 1.0) * 4.0) * 0.25
+                        if is_mixed_done:
+                            n_mixed_done_ut += 1
+                        if c_mixed and is_stg2_container:
+                            n_mixed_in_stg2_ut += 1
+                            if on_cooker:
+                                n_mixed_on_stg2_cooker += 1
+                        if is_cooked_done:
+                            n_cooked_done_ut += 1
+                            if n_dist_ut > max_cooked_dist:
+                                max_cooked_dist = n_dist_ut
+                            if is_mixed_done:
+                                n_stg2_cooked_done_ut += 1
+                    if is_done_any and n_ing_ut > 0:
+                        _update_topo(it, iid, (1,))
+            else:
+                if "extinguisher" in nm_l:
+                    continue
+                on = it.get("order_node")
+                cn = canonical_ingredient_name(str(on)) if on else ""
+                if is_workable:
+                    wp = float(it.get("work_progress") or 0.0)
+                    work_prog_sum += math.floor(min(max(wp, 0.0), 1.0) * 8.0) * 0.125
+                    if not it.get("is_held"):
+                        if "host_kind" in it:
+                            on_brd = (str(it.get("host_kind") or "") == "chopping_board")
+                        else:
+                            pos = it.get("pos")
+                            on_brd = bool(pos and len(pos) >= 3) and any(
+                                abs(float(pos[0]) - bx) < 0.75 and abs(float(pos[2]) - bz) < 0.75 and abs(float(pos[1]) - by) < 1.2
+                                for bx, by, bz in board_xyz
+                            )
+                        if on_brd:
+                            n_raw_on_board += 1
+                elif cn and (cn in self.choppable_ings):
+                    work_prog_sum += 1.0
+                    n_chopped_total += 1
+                    chopped_distinct.add(cn)
+                    _update_topo(it, iid, (0,))
+
+        sinks = state.get("sinks") or []
+        sink_dirty = sum(int(sk.get("plate_count", 0) or 0) for sk in sinks)
+        sink_clean_prog = sum(
+            math.floor(
+                min(max(float(sk.get("cleaning_timer", 0.0) or 0.0), 0.0) / max(float(sk.get("clean_plate_time", 2.5) or 2.5), 0.5), 1.0) * 4.0
+            ) * 0.25
+            for sk in sinks
+        )
+        rnd = state.get("round") or {}
+
+        # Channel 0 [0..31]: S_K x D4-invariant physical transformation subspace
+        v[0] = min(n_raw_on_board / 4.0, 2.0)
+        v[1] = min(work_prog_sum / 4.0, 2.5)
+        v[2] = min(n_chopped_total / 4.0, 2.0)
+        v[3] = min(len(chopped_distinct) / 4.0, 2.0)
+        v[4] = min(n_in_pots_active / 6.0, 2.0)
+        v[5] = min(max_ut_dist / 4.0, 2.0)
+        v[6] = min(n_ut_dist_sum / 6.0, 2.0)
+        v[7] = min(mix_prog_sum / 4.0, 2.5)
+        v[8] = min(n_mixed_done_ut / 4.0, 2.0)
+        v[9] = min(n_mixed_in_stg2_ut / 4.0, 2.0)
+        v[10] = min(n_mixed_on_stg2_cooker / 4.0, 2.0)
+        v[11] = min(n_pots_multi / 3.0, 2.0)
+        v[12] = min(cook_prog_sum / 4.0, 2.5)
+        v[13] = min(n_cooked_done_ut / 4.0, 2.0)
+        v[14] = min(n_stg2_cooked_done_ut / 4.0, 2.0)
+        v[15] = min(max_cooked_dist / 4.0, 2.0)
+        v[16] = min(n_plated_ings / 8.0, 2.5)
+        v[17] = min(n_plated_dist_sum / 8.0, 2.5)
+        v[18] = min(n_plates_1 / 4.0, 2.0)
+        v[19] = min(n_plates_2 / 4.0, 2.0)
+        v[20] = min(n_plates_3p / 4.0, 2.0)
+        v[21] = min(n_plated_cooked_ings / 4.0, 2.0)
+        v[22] = min(n_plated_stg2_ings / 4.0, 2.0)
+        v[23] = min(max_plate_dist / 4.0, 2.0)
+        v[24] = min(sink_dirty / 6.0, 2.0)
+        v[25] = min(sink_clean_prog / 2.0, 2.0)
+        v[26] = min(float(rnd.get("deliveries", 0) or 0) / 10.0, 3.0)
+
+        # Channel 1 [32..47]: strictly monotonic physical topology subspace
+        erc = state.get("ever_reach_core")
+        if isinstance(erc, (list, tuple)) and len(erc) >= 2:
+            v[32] = min(float(erc[0] or 0.0) / 20.0, 2.0)
+            v[33] = min(float(erc[1] or 0.0) / 20.0, 2.0)
+        v[34:38] = self._ever_on_dyn
+        v[38:42] = self._ever_transferred
+        v[42:46] = self._ever_dyn_moved
+        return v
+
+    @staticmethod
+    def _write_v414_slot(
+        ent: np.ndarray,
+        row: int,
+        slot: int,
+        qty_inc: float = 1.0,
+        chopped: bool = False,
+        chron_steps: Tuple[str, ...] = (),
+    ) -> None:
+        """Write lossless, alias-free per-slot features into `ent[row, 72:184]`."""
+        if slot < 0 or slot >= MAX_ING_SLOTS:
+            return
+        ent[row, V414_SLOT_QTY_OFF + slot] = min(ent[row, V414_SLOT_QTY_OFF + slot] + qty_inc, float(V414_SLOT_QTY_MAX))
+        if chopped:
+            ent[row, V414_SLOT_CHOP_OFF + slot] = 1.0
+        if len(chron_steps) >= 1 and chron_steps[0] in COOK_STEP_TO_IDX:
+            ent[row, V414_SLOT_STG1_OFF + slot * NUM_COOK_STEPS + COOK_STEP_TO_IDX[chron_steps[0]]] = 1.0
+        if len(chron_steps) >= 2 and chron_steps[1] in COOK_STEP_TO_IDX:
+            ent[row, V414_SLOT_STG2_OFF + slot * NUM_COOK_STEPS + COOK_STEP_TO_IDX[chron_steps[1]]] = 1.0
+
+    @staticmethod
+    def _merge_utensil_steps(
+        done_steps: Tuple[str, ...],
+        it_is_mixed: bool,
+        it_is_cooked: bool,
+        ut_cstep: str,
+        is_burnt: bool,
+    ) -> Tuple[str, ...]:
+        """Combine AssembledDefinitionNode chronological steps with outer utensil cooked/mixed truth."""
+        if is_burnt:
+            return ()
+        steps = list(done_steps)
+        if it_is_mixed and "Mixer" not in steps:
+            steps.insert(0, "Mixer")
+        if it_is_cooked and ut_cstep and ut_cstep != "Mixer" and ut_cstep not in steps:
+            steps.append(ut_cstep)
+        return tuple(steps)
+
+    @staticmethod
+    def _finalize_v414_node_summaries(ent: np.ndarray, n_valid: int) -> None:
+        """Populate strictly S_K-invariant node-level slot norms into `ent[:n_valid, 28:36]` and clear `36:52`."""
+        if n_valid <= 0:
+            return
+        qty = ent[:n_valid, V414_SLOT_QTY_OFF : V414_SLOT_QTY_OFF + MAX_ING_SLOTS]
+        chop = ent[:n_valid, V414_SLOT_CHOP_OFF : V414_SLOT_CHOP_OFF + MAX_ING_SLOTS]
+        stg1 = ent[:n_valid, V414_SLOT_STG1_OFF : V414_SLOT_STG1_OFF + MAX_ING_SLOTS * NUM_COOK_STEPS]
+        stg2 = ent[:n_valid, V414_SLOT_STG2_OFF : V414_SLOT_STG2_OFF + MAX_ING_SLOTS * NUM_COOK_STEPS]
+        q_l1 = qty.sum(axis=-1)
+        q_l0 = (qty > 0.5).sum(axis=-1).astype(np.float32)
+        c_l1 = chop.sum(axis=-1)
+        s1_l1 = stg1.sum(axis=-1)
+        s2_l1 = stg2.sum(axis=-1)
+        ent[:n_valid, 28] = np.minimum(q_l1 / 4.0, 2.5)
+        ent[:n_valid, 29] = np.minimum(q_l0 / 4.0, 2.0)
+        ent[:n_valid, 30] = np.minimum(c_l1 / 4.0, 2.0)
+        ent[:n_valid, 31] = np.minimum(s1_l1 / 4.0, 2.0)
+        ent[:n_valid, 32] = np.minimum(s2_l1 / 4.0, 2.0)
+        ent[:n_valid, 33] = (q_l1 > 0.5).astype(np.float32)
+        ent[:n_valid, 34] = (s2_l1 > 0.5).astype(np.float32)
+        ent[:n_valid, 35] = 0.0
+        ent[:n_valid, 36:52] = 0.0
+
     def _build_ego_grid(
         self,
         state: Dict[str, Any],
@@ -776,7 +1221,8 @@ class NativeObsBuilderV4:
         curiosity_vec: np.ndarray,
         pinned_id: int = 0,
     ) -> NativeObsV4:
-        ent = np.zeros((MAX_ENT, D_ENT), dtype=np.float32)
+        is_v414 = (self.obs_version == "v414")
+        ent = np.zeros((MAX_ENT, self.d_ent), dtype=np.float32)
         emask = np.zeros(MAX_ENT, dtype=bool)
         eids = np.zeros(MAX_ENT, dtype=np.int64)
         amask = np.zeros(MAX_ACTIONS, dtype=bool)
@@ -923,33 +1369,54 @@ class NativeObsBuilderV4:
                     mt_h = max(float(held.get("mix_time", 12.0) or 12.0), 1.0)
                     ent[i, 57] = _clip(float(held.get("mix_progress", 0.0) or 0.0) / mt_h, 0.0, 2.5)
                 raw_hcs = held.get("cook_step") or held.get("cook_station_type")
-                if raw_hcs:
-                    hcs = canonical_cook_step(str(raw_hcs))
-                    if hcs in COOK_STEP_TO_IDX:
-                        ent[i, 22 + COOK_STEP_TO_IDX[hcs]] = 1.0
+                hcs = canonical_cook_step(str(raw_hcs)) if raw_hcs else ""
+                if hcs in COOK_STEP_TO_IDX:
+                    ent[i, 22 + COOK_STEP_TO_IDX[hcs]] = 1.0
                 if "mix_time" in held:
                     ent[i, 22 + COOK_STEP_TO_IDX["Mixer"]] = 1.0
-                if h_cn:
-                    sl = self._slot_of(h_cn)
-                    if sl >= 0:
-                        ent[i, 28 + sl] = 1.0
-                c_items, cooked, mixed, burned, cs = _flatten_assembled_contents(held.get("contents"))
-                for ing, ic, im, ib in c_items:
-                    sl = self._slot_of(ing)
-                    if sl >= 0:
-                        ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 2.0)
-                        if ic or h_is_cooked:
-                            ent[i, 36 + sl] = 1.0
-                        if im or h_is_mixed:
-                            ent[i, 44 + sl] = 1.0
-                if cs in COOK_STEP_TO_IDX:
-                    ent[i, 22 + COOK_STEP_TO_IDX[cs]] = 1.0
-                if cooked or h_is_cooked or h_is_finished_chop:
-                    ent[i, 58] = 1.0
-                elif mixed or h_is_mixed:
-                    ent[i, 58] = 0.5
-                if burned or bool(held.get("is_burning", False)) or h_is_overmixed:
-                    ent[i, 53] = 1.0
+                if is_v414:
+                    h_burnt_outer = bool(held.get("is_burning", False)) or h_is_overmixed
+                    if h_cn:
+                        self._write_v414_slot(ent, i, self._slot_of(h_cn), qty_inc=1.0, chopped=h_is_finished_chop)
+                    c_items4, cooked, mixed, burned, cs = _flatten_assembled_contents_v414(held.get("contents"))
+                    for ing, ic, im, ib, dsteps in c_items4:
+                        sl = self._slot_of(ing)
+                        m_steps = self._merge_utensil_steps(dsteps, h_is_mixed or im, h_is_cooked or ic, hcs, ib or h_burnt_outer)
+                        self._write_v414_slot(
+                            ent, i, sl, qty_inc=1.0,
+                            chopped=(ing in self.choppable_ings),
+                            chron_steps=m_steps,
+                        )
+                    if cs in COOK_STEP_TO_IDX:
+                        ent[i, 22 + COOK_STEP_TO_IDX[cs]] = 1.0
+                    if cooked or h_is_cooked or h_is_finished_chop:
+                        ent[i, 58] = 1.0
+                    elif mixed or h_is_mixed:
+                        ent[i, 58] = 0.5
+                    if burned or h_burnt_outer:
+                        ent[i, 53] = 1.0
+                else:
+                    if h_cn:
+                        sl = self._slot_of(h_cn)
+                        if sl >= 0:
+                            ent[i, 28 + sl] = 1.0
+                    c_items, cooked, mixed, burned, cs = _flatten_assembled_contents(held.get("contents"))
+                    for ing, ic, im, ib in c_items:
+                        sl = self._slot_of(ing)
+                        if sl >= 0:
+                            ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 2.0)
+                            if ic or h_is_cooked:
+                                ent[i, 36 + sl] = 1.0
+                            if im or h_is_mixed:
+                                ent[i, 44 + sl] = 1.0
+                    if cs in COOK_STEP_TO_IDX:
+                        ent[i, 22 + COOK_STEP_TO_IDX[cs]] = 1.0
+                    if cooked or h_is_cooked or h_is_finished_chop:
+                        ent[i, 58] = 1.0
+                    elif mixed or h_is_mixed:
+                        ent[i, 58] = 0.5
+                    if burned or bool(held.get("is_burning", False)) or h_is_overmixed:
+                        ent[i, 53] = 1.0
 
         orders = state.get("orders") or []
         for oi, od in enumerate(orders[:6]):
@@ -965,14 +1432,22 @@ class NativeObsBuilderV4:
             reqs = self.recipe_specs.get(rname, [])
             for ing, steps in reqs:
                 sl = self._slot_of(ing)
-                if sl >= 0:
-                    ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 3.0)
-                    if ing in self.choppable_ings:
-                        ent[i, 36 + sl] = 1.0
-                    if steps:
-                        last_st = steps[-1]
-                        code = (COOK_STEP_TO_IDX.get(last_st, 0) + 1) / 6.0
-                        ent[i, 44 + sl] = -code if len(steps) >= 2 else code
+                if is_v414:
+                    # Chronological inner-to-outer order: ('Oven', 'Mixer') -> ('Mixer', 'Oven')
+                    self._write_v414_slot(
+                        ent, i, sl, qty_inc=1.0,
+                        chopped=(ing in self.choppable_ings),
+                        chron_steps=tuple(reversed(steps)),
+                    )
+                else:
+                    if sl >= 0:
+                        ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 3.0)
+                        if ing in self.choppable_ings:
+                            ent[i, 36 + sl] = 1.0
+                        if steps:
+                            last_st = steps[-1]
+                            code = (COOK_STEP_TO_IDX.get(last_st, 0) + 1) / 6.0
+                            ent[i, 44 + sl] = -code if len(steps) >= 2 else code
                 for st_name in steps:
                     if st_name in COOK_STEP_TO_IDX:
                         ent[i, 22 + COOK_STEP_TO_IDX[st_name]] = 1.0
@@ -1166,7 +1641,9 @@ class NativeObsBuilderV4:
             sp = st.get("spawns")
             if sp:
                 sl = self._slot_of(sp)
-                if sl >= 0:
+                if is_v414:
+                    self._write_v414_slot(ent, i, sl, qty_inc=1.0, chopped=False)
+                elif sl >= 0:
                     ent[i, 28 + sl] = 1.0
             ctype = canonical_cook_step(str(st.get("cooker_type") or ""))
             if ctype in COOK_STEP_TO_IDX:
@@ -1379,35 +1856,57 @@ class NativeObsBuilderV4:
             ent[i, 63] = 1.0 if is_held_mate else 0.0
 
             raw_cs = it.get("cook_step") or it.get("cook_station_type")
-            if raw_cs:
-                cs = canonical_cook_step(str(raw_cs))
-                if cs in COOK_STEP_TO_IDX:
-                    ent[i, 22 + COOK_STEP_TO_IDX[cs]] = 1.0
+            ut_cs = canonical_cook_step(str(raw_cs)) if raw_cs else ""
+            if ut_cs in COOK_STEP_TO_IDX:
+                ent[i, 22 + COOK_STEP_TO_IDX[ut_cs]] = 1.0
             if "mix_time" in it:
                 ent[i, 22 + COOK_STEP_TO_IDX["Mixer"]] = 1.0
 
-            if cn:
-                sl = self._slot_of(cn)
-                if sl >= 0:
-                    ent[i, 28 + sl] = 1.0
-            if it.get("contents"):
-                c_items, cooked, mixed, burned, cs2 = _flatten_assembled_contents(it.get("contents"))
-                for ing, ic, im, ib in c_items:
-                    sl = self._slot_of(ing)
+            if is_v414:
+                it_burnt_outer = bool(it.get("is_burning", False)) or bool(it.get("is_overmixed", False))
+                if cn:
+                    self._write_v414_slot(ent, i, self._slot_of(cn), qty_inc=1.0, chopped=is_finished_chop)
+                if it.get("contents"):
+                    c_items4, cooked, mixed, burned, cs2 = _flatten_assembled_contents_v414(it.get("contents"))
+                    for ing, ic, im, ib, dsteps in c_items4:
+                        sl = self._slot_of(ing)
+                        m_steps = self._merge_utensil_steps(dsteps, it_is_mixed or im, it_is_cooked or ic, ut_cs, ib or it_burnt_outer)
+                        self._write_v414_slot(
+                            ent, i, sl, qty_inc=1.0,
+                            chopped=(ing in self.choppable_ings),
+                            chron_steps=m_steps,
+                        )
+                    if cs2 in COOK_STEP_TO_IDX:
+                        ent[i, 22 + COOK_STEP_TO_IDX[cs2]] = 1.0
+                    if cooked:
+                        ent[i, 58] = 1.0
+                    elif mixed and ent[i, 58] < 0.5:
+                        ent[i, 58] = 0.5
+                    if burned:
+                        ent[i, 53] = 1.0
+            else:
+                if cn:
+                    sl = self._slot_of(cn)
                     if sl >= 0:
-                        ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 3.0)
-                        if ic or it_is_cooked:
-                            ent[i, 36 + sl] = 1.0
-                        if im or it_is_mixed:
-                            ent[i, 44 + sl] = 1.0
-                if cs2 in COOK_STEP_TO_IDX:
-                    ent[i, 22 + COOK_STEP_TO_IDX[cs2]] = 1.0
-                if cooked:
-                    ent[i, 58] = 1.0
-                elif mixed and ent[i, 58] < 0.5:
-                    ent[i, 58] = 0.5
-                if burned:
-                    ent[i, 53] = 1.0
+                        ent[i, 28 + sl] = 1.0
+                if it.get("contents"):
+                    c_items, cooked, mixed, burned, cs2 = _flatten_assembled_contents(it.get("contents"))
+                    for ing, ic, im, ib in c_items:
+                        sl = self._slot_of(ing)
+                        if sl >= 0:
+                            ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 3.0)
+                            if ic or it_is_cooked:
+                                ent[i, 36 + sl] = 1.0
+                            if im or it_is_mixed:
+                                ent[i, 44 + sl] = 1.0
+                    if cs2 in COOK_STEP_TO_IDX:
+                        ent[i, 22 + COOK_STEP_TO_IDX[cs2]] = 1.0
+                    if cooked:
+                        ent[i, 58] = 1.0
+                    elif mixed and ent[i, 58] < 0.5:
+                        ent[i, 58] = 0.5
+                    if burned:
+                        ent[i, 53] = 1.0
 
             # Pure physical legality mask for item token (never duplicate fire WRK; trust host_kind when present!)
             if "host_kind" in it:
@@ -1628,7 +2127,11 @@ class NativeObsBuilderV4:
         op_clamped = max(0, min(int(prev_op), 4))
         g[15 + op_clamped] = 1.0
         g[20] = 1.0 if prev_changed < 0.5 else 0.0
-        if held_self is not None:
+        if is_v414:
+            self._finalize_v414_node_summaries(ent, tok)
+            if tok > 0:
+                g[21:29] = ent[0, 28:36]
+        elif held_self is not None:
             on = held_self.get("order_node")
             if on:
                 sl = self._slot_of(on)
@@ -1685,7 +2188,7 @@ def apply_intent_features(
         mate_idx = 1 - self_idx
         ob = obs_pair[self_idx]
         ent, eids, emask = ob.entities, ob.entity_ids, ob.entity_mask
-        ent[:, INTENT_MATE_SKILL0:D_ENT] = 0.0
+        ent[:, INTENT_MATE_SKILL0 : INTENT_MATE_SKILL0 + 8] = 0.0
         n_valid = int(emask.sum())
 
         def _strength(ci: int) -> float:

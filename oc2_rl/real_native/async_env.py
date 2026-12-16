@@ -45,6 +45,7 @@ from oc2_rl.real_native.native_obs import (
     NATIVE_CURIOSITY_DIM,
     NUM_ENTITY_SKILLS,
     NativeObsV4,
+    ent_dim_for_version,
 )
 
 MAX_TRUNCS_PER_CHUNK = 4
@@ -63,17 +64,19 @@ class _CudaGraphActorRunner:
         use_amp: bool,
         amp_dtype: torch.dtype,
         buckets: Sequence[int] = _INFER_GRAPH_BUCKETS,
+        d_ent: int = D_ENT,
     ):
         self.device = device
         self.stream = stream
         self.hidden_dim = int(hidden_dim)
+        self.d_ent = int(d_ent)
         self.buckets = tuple(sorted(set(int(b) for b in buckets if int(b) > 0)))
         self.max_b = self.buckets[-1]
         self._wait_idx = MAX_ENT * NUM_ENTITY_SKILLS
 
         # Single shared pinned CPU staging buffers (fp16 obs directly from SHM -> zero CPU fp32 cast!)
         self.ego_pin = torch.zeros((self.max_b, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=torch.float16, pin_memory=True)
-        self.ent_pin = torch.zeros((self.max_b, 2, MAX_ENT, D_ENT), dtype=torch.float16, pin_memory=True)
+        self.ent_pin = torch.zeros((self.max_b, 2, MAX_ENT, self.d_ent), dtype=torch.float16, pin_memory=True)
         self.em_pin = torch.zeros((self.max_b, 2, MAX_ENT), dtype=torch.bool, pin_memory=True)
         self.gv_pin = torch.zeros((self.max_b, 2, D_GLOB), dtype=torch.float16, pin_memory=True)
         self.am_pin = torch.zeros((self.max_b, 2, MAX_ACTIONS), dtype=torch.bool, pin_memory=True)
@@ -93,7 +96,7 @@ class _CudaGraphActorRunner:
         with torch.cuda.stream(stream), torch.no_grad():
             for K in self.buckets:
                 ego_g = torch.zeros((K * 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), device=device, dtype=torch.float16)
-                ent_g = torch.zeros((K * 2, MAX_ENT, D_ENT), device=device, dtype=torch.float16)
+                ent_g = torch.zeros((K * 2, MAX_ENT, self.d_ent), device=device, dtype=torch.float16)
                 em_g = torch.zeros((K * 2, MAX_ENT), device=device, dtype=torch.bool)
                 em_g[:, 0] = True
                 gv_g = torch.zeros((K * 2, D_GLOB), device=device, dtype=torch.float16)
@@ -143,7 +146,7 @@ class _CudaGraphActorRunner:
         slot = self._graphs[K]
         with torch.cuda.stream(self.stream), torch.no_grad():
             slot["ego"].copy_(self.ego_pin[:K].reshape(K * 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), non_blocking=True)
-            slot["ent"].copy_(self.ent_pin[:K].reshape(K * 2, MAX_ENT, D_ENT), non_blocking=True)
+            slot["ent"].copy_(self.ent_pin[:K].reshape(K * 2, MAX_ENT, self.d_ent), non_blocking=True)
             slot["em"].copy_(self.em_pin[:K].reshape(K * 2, MAX_ENT), non_blocking=True)
             slot["gv"].copy_(self.gv_pin[:K].reshape(K * 2, D_GLOB), non_blocking=True)
             slot["am"].copy_(self.am_pin[:K].reshape(K * 2, MAX_ACTIONS), non_blocking=True)
@@ -164,15 +167,17 @@ def async_traj_shm_layout(
     n_slots: int,
     T: int,
     hidden_dim: int,
+    d_ent: int = D_ENT,
 ) -> Tuple[int, Dict[str, Tuple[int, Tuple[int, ...], Any]]]:
     """8-byte-aligned mmap ring-buffer layout for `n_slots` independent length-T trajectories.
 
     Large observation tensors use float16 (~182 MB for 80x64 slots, 2x higher memory bandwidth);
     scalars, rewards, logps, values, curiosity & GRU states remain exact float32.
     """
+    de = int(d_ent)
     specs = [
         ("ego_grid", (n_slots, T, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), np.float16),
-        ("entities", (n_slots, T, 2, MAX_ENT, D_ENT), np.float16),
+        ("entities", (n_slots, T, 2, MAX_ENT, de), np.float16),
         ("entity_mask", (n_slots, T, 2, MAX_ENT), np.bool_),
         ("globals_vec", (n_slots, T, 2, D_GLOB), np.float16),
         ("action_mask", (n_slots, T, 2, MAX_ACTIONS), np.bool_),
@@ -192,7 +197,7 @@ def async_traj_shm_layout(
         ("changed", (n_slots, T, 2), np.float32),
         # Bootstrap obs after step T-1 (used for last_val & seeding step-0 if done[T-1])
         ("last_ego_grid", (n_slots, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), np.float16),
-        ("last_entities", (n_slots, 2, MAX_ENT, D_ENT), np.float16),
+        ("last_entities", (n_slots, 2, MAX_ENT, de), np.float16),
         ("last_entity_mask", (n_slots, 2, MAX_ENT), np.bool_),
         ("last_globals_vec", (n_slots, 2, D_GLOB), np.float16),
         ("last_curiosity", (n_slots, NATIVE_CURIOSITY_DIM), np.float32),
@@ -200,7 +205,7 @@ def async_traj_shm_layout(
         ("trunc_t", (n_slots, MAX_TRUNCS_PER_CHUNK), np.int16),
         ("trunc_count", (n_slots,), np.int16),
         ("final_ego_grid", (n_slots, MAX_TRUNCS_PER_CHUNK, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), np.float16),
-        ("final_entities", (n_slots, MAX_TRUNCS_PER_CHUNK, 2, MAX_ENT, D_ENT), np.float16),
+        ("final_entities", (n_slots, MAX_TRUNCS_PER_CHUNK, 2, MAX_ENT, de), np.float16),
         ("final_entity_mask", (n_slots, MAX_TRUNCS_PER_CHUNK, 2, MAX_ENT), np.bool_),
         ("final_globals_vec", (n_slots, MAX_TRUNCS_PER_CHUNK, 2, D_GLOB), np.float16),
     ]
@@ -235,7 +240,8 @@ def _async_shard_main(
     global_boot_sem: Any = None,
 ) -> None:
     """OS process hosting `local_n = s1 - s0` COMPLETELY INDEPENDENT Unity env threads (ZERO cross-env barrier!)."""
-    nbytes, layout = async_traj_shm_layout(n_slots, T, hidden_dim)
+    d_ent = ent_dim_for_version(str(env_kwargs.get("obs_version", "v413")))
+    nbytes, layout = async_traj_shm_layout(n_slots, T, hidden_dim, d_ent=d_ent)
     ring_f = open(ring_path, "r+b")
     ring_mm = mmap.mmap(ring_f.fileno(), nbytes)
     views = attach_async_shm_views(ring_mm, layout)
@@ -371,6 +377,8 @@ def _async_shard_main(
             ep_jitter_steps=16,
             seed=int(env_kwargs["seed"]) + g_i * 97,
             boot_sem=boot_sem,
+            obs_version=str(env_kwargs.get("obs_version", "v413")),
+            sk_augment=bool(env_kwargs.get("sk_augment", False)),
         )
         envs[loc_i] = env
 
@@ -623,10 +631,15 @@ class AsyncNativeV4Pool:
         max_batch_wait_ms: float = 1.5,
         episodes_per_scene: int = 1,
         seed: int = 42,
+        obs_version: str = "v413",
+        sk_augment: bool = False,
     ):
         self.num_envs = int(num_envs)
         self.T = int(rollout_steps)
         self.hidden_dim = int(hidden_dim)
+        self.obs_version = str(obs_version)
+        self.sk_augment = bool(sk_augment)
+        self.d_ent = ent_dim_for_version(self.obs_version)
         self.scenes = list(scenes)
         self.infer_agent = infer_agent
         self.infer_device = infer_device
@@ -644,7 +657,7 @@ class AsyncNativeV4Pool:
 
         # File-backed mmap ring buffer in /tmp (immune to Docker's 64MB /dev/shm SIGBUS limit!)
         self.n_slots = self.num_envs * 2 + 16
-        nbytes, self._layout = async_traj_shm_layout(self.n_slots, self.T, self.hidden_dim)
+        nbytes, self._layout = async_traj_shm_layout(self.n_slots, self.T, self.hidden_dim, d_ent=self.d_ent)
         self._ring_path = os.path.join(
             tempfile.gettempdir(), f"oc2_async_ring_{os.getpid()}_{int(time.time() * 1000)}.bin"
         )
@@ -720,6 +733,8 @@ class AsyncNativeV4Pool:
                 "fake_nprocs": int(fake_nprocs),
                 "episodes_per_scene": max(1, int(episodes_per_scene)),
                 "seed": int(seed),
+                "obs_version": self.obs_version,
+                "sk_augment": self.sk_augment,
             }
             p = ctx.Process(
                 target=_async_shard_main,
@@ -842,7 +857,7 @@ class AsyncNativeV4Pool:
             h_dst = runner.h_np
         else:
             ego_dst = np.empty((B, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float16)
-            ent_dst = np.empty((B, 2, MAX_ENT, D_ENT), dtype=np.float16)
+            ent_dst = np.empty((B, 2, MAX_ENT, self.d_ent), dtype=np.float16)
             em_dst = np.empty((B, 2, MAX_ENT), dtype=bool)
             gv_dst = np.empty((B, 2, D_GLOB), dtype=np.float16)
             am_dst = np.empty((B, 2, MAX_ACTIONS), dtype=bool)
@@ -875,7 +890,7 @@ class AsyncNativeV4Pool:
                 )
                 with stream_ctx, torch.no_grad():
                     ego_t = torch.as_tensor(ego_dst.reshape(B * 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), device=self.infer_device).float()
-                    ent_t = torch.as_tensor(ent_dst.reshape(B * 2, MAX_ENT, D_ENT), device=self.infer_device).float()
+                    ent_t = torch.as_tensor(ent_dst.reshape(B * 2, MAX_ENT, self.d_ent), device=self.infer_device).float()
                     em_t = torch.as_tensor(em_dst.reshape(B * 2, MAX_ENT), device=self.infer_device)
                     gv_t = torch.as_tensor(gv_dst.reshape(B * 2, D_GLOB), device=self.infer_device).float()
                     am_t = torch.as_tensor(am_dst.reshape(B * 2, MAX_ACTIONS), device=self.infer_device)
@@ -920,6 +935,7 @@ class AsyncNativeV4Pool:
                                 hidden_dim=self.hidden_dim,
                                 use_amp=self.use_amp,
                                 amp_dtype=self.amp_dtype,
+                                d_ent=self.d_ent,
                             )
                         print(
                             f"[AsyncNativeV4Pool] CUDA Graph inference enabled on {self.infer_device} "

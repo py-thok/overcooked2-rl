@@ -28,7 +28,10 @@ def evaluate(
 ) -> None:
     device = torch.device(device_str)
     ck = torch.load(ckpt_path, map_location=device, weights_only=False)
-    agent = NativeRealMAPPOAgent().to(device)
+    ck_cfg = ck.get("cfg") or {}
+    obs_version = str((ck_cfg.get("env") or {}).get("obs_version", "v413"))
+    sk_equivariant = bool((ck_cfg.get("model") or {}).get("sk_equivariant", obs_version == "v414"))
+    agent = NativeRealMAPPOAgent(sk_equivariant=sk_equivariant).to(device)
     agent.load_state_dict(ck["model"])
     agent.eval()
 
@@ -42,6 +45,8 @@ def evaluate(
         max_idle_sec=120.0,
         skill_timescale=skill_timescale,
         windowed=windowed,
+        obs_version=obs_version,
+        sk_augment=False,
     )
     scores = []
     try:
