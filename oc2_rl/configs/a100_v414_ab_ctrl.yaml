@@ -50,7 +50,7 @@ ppo:
   batch_trajs: 32
   max_policy_lag: 6
   chunk_len: 16
-  batch_chunks: 96
+  batch_chunks: 64
   ppo_epochs: 4
   lr_actor: 0.00025
   lr_critic: 0.0004
