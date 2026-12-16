@@ -242,7 +242,16 @@ def _prepare_linux_worker_dir(base_dir: str, port: int) -> str:
         if not os.path.exists(src):
             return
         if os.path.lexists(dst):
-            return
+            if (not hard) and os.path.islink(dst):
+                try:
+                    if os.readlink(dst) != src:
+                        os.unlink(dst)
+                    else:
+                        return
+                except OSError:
+                    return
+            else:
+                return
         if hard:
             try:
                 os.link(src, dst)

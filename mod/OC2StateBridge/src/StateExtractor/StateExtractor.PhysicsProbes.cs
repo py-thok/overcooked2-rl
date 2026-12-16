@@ -64,7 +64,7 @@ namespace OC2StateBridge
                 if (col == null) continue;
                 if (Vector3.Dot(_rayHits[i].normal, Vector3.up) < 0.53f) continue;
                 if (_v4SinkingColIds.Count > 0 && _v4SinkingColIds.Contains(col.GetInstanceID())) return true;
-                if (col.GetComponentInParent<PilotMovement>() != null) return true;
+                if (col.GetComponentInParent<PilotMovement>() != null || IsPilotPlatformId(GetColliderGridId(col))) return true;
                 if (multiGrid)
                 {
                     GridManager gm = col.GetComponentInParent<GridManager>();
@@ -453,6 +453,25 @@ namespace OC2StateBridge
             int cid = col.GetInstanceID();
             int gid;
             if (_colGridIdCache.TryGetValue(cid, out gid)) return gid;
+            int plId;
+            if (_v4PlatformColToId.TryGetValue(cid, out plId))
+            {
+                _colGridIdCache[cid] = plId;
+                return plId;
+            }
+            if (_v4PlatformRootToId.Count > 0)
+            {
+                Transform tr = col.transform;
+                while (tr != null)
+                {
+                    if (_v4PlatformRootToId.TryGetValue(tr.gameObject.GetInstanceID(), out plId))
+                    {
+                        _colGridIdCache[cid] = plId;
+                        return plId;
+                    }
+                    tr = tr.parent;
+                }
+            }
             PilotMovement pm = col.GetComponentInParent<PilotMovement>();
             if (pm != null && pm.gameObject != null)
             {
@@ -500,6 +519,21 @@ namespace OC2StateBridge
                     selfGridId = GetColliderGridId(gcol);
                     selfFloorVel = GetColliderMotionVelXZ(gcol, selfGridId);
                     return;
+                }
+                if (_v4PlatformRootToId.Count > 0)
+                {
+                    Transform tr = pgo.transform.parent;
+                    while (tr != null)
+                    {
+                        int plId;
+                        if (_v4PlatformRootToId.TryGetValue(tr.gameObject.GetInstanceID(), out plId))
+                        {
+                            selfGridId = plId;
+                            selfFloorVel = GetGridVelocityXZ(selfGridId);
+                            return;
+                        }
+                        tr = tr.parent;
+                    }
                 }
                 PilotMovement ppm = pgo.transform.GetComponentInParent<PilotMovement>();
                 if (ppm != null && ppm.gameObject != null)

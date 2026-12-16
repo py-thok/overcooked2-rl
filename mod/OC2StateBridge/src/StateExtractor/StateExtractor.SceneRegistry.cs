@@ -98,6 +98,8 @@ namespace OC2StateBridge
         private static readonly System.Collections.Generic.HashSet<int> _everReachCoreUnion = new System.Collections.Generic.HashSet<int>();
         private static int _everReachBothCount = 0;
         private static readonly System.Collections.Generic.List<CachedPlatformInfo> _v4Platforms = new System.Collections.Generic.List<CachedPlatformInfo>(16);
+        private static readonly System.Collections.Generic.Dictionary<int, int> _v4PlatformColToId = new System.Collections.Generic.Dictionary<int, int>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, int> _v4PlatformRootToId = new System.Collections.Generic.Dictionary<int, int>(8);
         private static readonly System.Collections.Generic.Dictionary<int, int> _itemHostIdx = new System.Collections.Generic.Dictionary<int, int>(64);
         private static readonly System.Collections.Generic.HashSet<int> _knownItemIds = new System.Collections.Generic.HashSet<int>();
         private static readonly System.Collections.Generic.Dictionary<int, GameObject> _objById = new System.Collections.Generic.Dictionary<int, GameObject>(256);
@@ -195,6 +197,8 @@ namespace OC2StateBridge
             _everReachCoreUnion.Clear();
             _everReachBothCount = 0;
             _v4Platforms.Clear();
+            _v4PlatformColToId.Clear();
+            _v4PlatformRootToId.Clear();
             _itemHostIdx.Clear();
             _knownItemIds.Clear();
             _objById.Clear();
@@ -369,9 +373,10 @@ namespace OC2StateBridge
                     if (fc == null || !fc.enabled || fc.isTrigger || fc.gameObject == null || !fc.gameObject.activeInHierarchy) continue;
                     Bounds b = fc.bounds;
                     if (b.size.x < 0.45f || b.size.z < 0.45f) continue;
-                    float dx = Mathf.Min(0.30f * b.size.x, Mathf.Max(0f, b.size.x * 0.5f - 0.45f));
-                    float dz = Mathf.Min(0.30f * b.size.z, Mathf.Max(0f, b.size.z * 0.5f - 0.45f));
+                    float dx = Mathf.Min(0.30f * b.size.x, Mathf.Max(0f, b.size.x * 0.5f - 0.55f));
+                    float dz = Mathf.Min(0.30f * b.size.z, Mathf.Max(0f, b.size.z * 0.5f - 0.55f));
                     float topY = b.max.y;
+                    bool compactRaft = (b.size.x <= 3.6f && b.size.z <= 3.6f);
                     // Sample slab center + 4 safely inset interior points (zero edge-lip boarding!)
                     for (int s = 0; s < 5; s++)
                     {
@@ -383,9 +388,10 @@ namespace OC2StateBridge
                         if (Mathf.Abs(fy - topY) > 0.65f) continue;
                         if (HasSolidObstacleAtPublic(cand, fy, om)) continue;
                         Vector3 exactPt = new Vector3(cand.x, fy, cand.z);
-                        // Slight preference for slab center (s==0) so chefs stand securely inside the raft
+                        // On compact rafts (e.g. 2.4x2.4m MovingPlatform2 rafts), strictly prefer the interior
+                        // slab center (s==0) whenever unobstructed; on large platforms, prefer nearest safe inset spot.
                         float d2 = (exactPt.x - refPos.x) * (exactPt.x - refPos.x) + (exactPt.z - refPos.z) * (exactPt.z - refPos.z);
-                        float score = d2 + (s == 0 ? 0f : 0.25f);
+                        float score = d2 + (s == 0 ? 0f : (compactRaft ? 100f : 0.25f));
                         if (score < bestScore)
                         {
                             bestScore = score;
@@ -393,16 +399,6 @@ namespace OC2StateBridge
                             found = true;
                         }
                     }
-                }
-            }
-            if (!found)
-            {
-                float fy0;
-                Vector3 p0 = pi.Go.transform.position;
-                if (TryGetFloorY(p0, p0.y + 0.80f, lm, out fy0) && !HasSolidObstacleAtPublic(p0, fy0, om))
-                {
-                    boardPos = new Vector3(p0.x, fy0, p0.z);
-                    found = true;
                 }
             }
             return found;
@@ -737,6 +733,8 @@ namespace OC2StateBridge
                 _v4StationDynNow.Clear();
                 _v4MotionPrevTime = -1f;
                 _v4Platforms.Clear();
+            _v4PlatformColToId.Clear();
+            _v4PlatformRootToId.Clear();
                 _v4LiftCandCols.Clear();
                 _v4LiftMinY.Clear();
                 _v4LiftMaxY.Clear();
@@ -1001,6 +999,63 @@ namespace OC2StateBridge
             }
             catch { }
 
+            // Scan PilotMovement / PilotRotation moving floor platforms once per scene (BEFORE station IsDyn tagging!).
+            // Note: Overcooked! 2's MovingPlatformSystem prefabs mount MovingFloor & platform counters as SIBLINGS of
+            // MovingSection under a dedicated single-PilotMovement parent container (`par`), NOT as children of MovingSection.
+            if (_v4Platforms.Count == 0)
+            {
+                try
+                {
+                    int plLm, plOm;
+                    GetPhysicsMasks(out plLm, out plOm);
+                    PilotMovement[] pms = UnityEngine.Object.FindObjectsOfType<PilotMovement>();
+                    for (int i = 0; i < pms.Length; i++)
+                    {
+                        PilotMovement pm = pms[i];
+                        if (pm == null || pm.gameObject == null) continue;
+                        CachedPlatformInfo pi = new CachedPlatformInfo();
+                        pi.Go = pm.gameObject;
+                        pi.Id = pm.gameObject.GetInstanceID();
+                        pi.Name = CleanName(pm.gameObject.name);
+                        pi.IsRotation = (pm is PilotRotation);
+                        pi.InitPos = pm.transform.position;
+                        pi.InitRotY = pm.transform.eulerAngles.y;
+
+                        Transform container = pm.transform;
+                        Transform par = pm.transform.parent;
+                        if (par != null && par.GetComponent<GridManager>() == null)
+                        {
+                            PilotMovement[] sibPms = par.GetComponentsInChildren<PilotMovement>(false);
+                            if (sibPms != null && sibPms.Length == 1)
+                                container = par;
+                        }
+                        _v4PlatformRootToId[container.gameObject.GetInstanceID()] = pi.Id;
+                        _v4PlatformRootToId[pm.gameObject.GetInstanceID()] = pi.Id;
+
+                        Collider[] childCols = container.GetComponentsInChildren<Collider>(false);
+                        System.Collections.Generic.List<Collider> fCols = new System.Collections.Generic.List<Collider>(4);
+                        if (childCols != null)
+                        {
+                            for (int ci = 0; ci < childCols.Length; ci++)
+                            {
+                                Collider cc = childCols[ci];
+                                if (cc == null || cc.isTrigger || !cc.enabled || cc.gameObject == null) continue;
+                                if (cc.GetComponentInParent<PlayerControls>() != null || cc.GetComponentInParent<PhysicalAttachment>() != null) continue;
+                                _v4PlatformColToId[cc.GetInstanceID()] = pi.Id;
+                                if (((1 << cc.gameObject.layer) & plLm) == 0) continue;
+                                if (cc.GetComponent<AttachStation>() != null || cc.GetComponentInParent<AttachStation>() != null) continue;
+                                Bounds cb = cc.bounds;
+                                if (cb.size.x < 0.45f || cb.size.z < 0.45f) continue;
+                                fCols.Add(cc);
+                            }
+                        }
+                        pi.FloorCols = fCols.ToArray();
+                        _v4Platforms.Add(pi);
+                    }
+                }
+                catch { }
+            }
+
             // Lowest station height = lowest kitchen floor reference (multi-floor levels like s_wizard_school_3_4 span ~2m).
             // Also tag stations mounted on secondary/moving GridManagers or Animators/PilotMovement (`IsDyn`) and cache InitPos.
             bool multiGrid = (GridManager.GetActiveCount() > 1);
@@ -1022,6 +1077,15 @@ namespace OC2StateBridge
                             isDyn = true;
                     }
                     if (!isDyn && st.Go.GetComponentInParent<PilotMovement>() != null) isDyn = true;
+                    if (!isDyn && _v4PlatformRootToId.Count > 0)
+                    {
+                        Transform tr = st.Go.transform;
+                        while (tr != null)
+                        {
+                            if (_v4PlatformRootToId.ContainsKey(tr.gameObject.GetInstanceID())) { isDyn = true; break; }
+                            tr = tr.parent;
+                        }
+                    }
                 }
                 catch { }
                 st.IsDyn = isDyn;
@@ -1030,47 +1094,6 @@ namespace OC2StateBridge
             if (!float.IsInfinity(minY))
             {
                 _sceneMinFloorY = float.IsNaN(_sceneMinFloorY) || newScene ? minY : Mathf.Min(_sceneMinFloorY, minY);
-            }
-
-            // Scan PilotMovement / PilotRotation moving floor platforms once per scene (preserving InitPos/InitRotY!)
-            if (_v4Platforms.Count == 0)
-            {
-                try
-                {
-                    int plLm, plOm;
-                    GetPhysicsMasks(out plLm, out plOm);
-                    PilotMovement[] pms = UnityEngine.Object.FindObjectsOfType<PilotMovement>();
-                    for (int i = 0; i < pms.Length; i++)
-                    {
-                        PilotMovement pm = pms[i];
-                        if (pm == null || pm.gameObject == null) continue;
-                        CachedPlatformInfo pi = new CachedPlatformInfo();
-                        pi.Go = pm.gameObject;
-                        pi.Id = pm.gameObject.GetInstanceID();
-                        pi.Name = CleanName(pm.gameObject.name);
-                        pi.IsRotation = (pm is PilotRotation);
-                        pi.InitPos = pm.transform.position;
-                        pi.InitRotY = pm.transform.eulerAngles.y;
-                        Collider[] childCols = pm.gameObject.GetComponentsInChildren<Collider>(false);
-                        System.Collections.Generic.List<Collider> fCols = new System.Collections.Generic.List<Collider>(4);
-                        if (childCols != null)
-                        {
-                            for (int ci = 0; ci < childCols.Length; ci++)
-                            {
-                                Collider cc = childCols[ci];
-                                if (cc == null || cc.isTrigger || !cc.enabled || cc.gameObject == null) continue;
-                                if (((1 << cc.gameObject.layer) & plLm) == 0) continue;
-                                if (cc.GetComponent<AttachStation>() != null || cc.GetComponentInParent<AttachStation>() != null) continue;
-                                Bounds cb = cc.bounds;
-                                if (cb.size.x < 0.45f || cb.size.z < 0.45f) continue;
-                                fCols.Add(cc);
-                            }
-                        }
-                        pi.FloorCols = fCols.ToArray();
-                        _v4Platforms.Add(pi);
-                    }
-                }
-                catch { }
             }
 
             // Scan ground-layer slab colliders ONCE per scene to detect station-less vertical elevators (e.g. s_city_h3)
@@ -1087,7 +1110,7 @@ namespace OC2StateBridge
                         Collider col = allCols[i];
                         if (col == null || col.isTrigger || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
                         if (((1 << col.gameObject.layer) & glm) == 0) continue;
-                        if (col.GetComponentInParent<PilotMovement>() != null) continue;
+                        if (col.GetComponentInParent<PilotMovement>() != null || _v4PlatformColToId.ContainsKey(col.GetInstanceID())) continue;
                         if (col.GetComponent<AttachStation>() != null) continue;
                         Bounds b = col.bounds;
                         if (b.size.x < 0.4f || b.size.x > 16.0f || b.size.z < 0.4f || b.size.z > 16.0f) continue;

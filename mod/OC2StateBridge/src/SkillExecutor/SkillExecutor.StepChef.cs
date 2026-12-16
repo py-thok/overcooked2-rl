@@ -313,7 +313,8 @@ namespace OC2StateBridge
                         StopStalled(idx, t);
                         return;
                     }
-                    InputInjector.ApplyWorldMove(idx, pDir.x * 0.75f, pDir.z * 0.75f, false, false, false);
+                    float spd = Mathf.Clamp(dPlat * 1.2f, 0.25f, 0.75f);
+                    InputInjector.ApplyWorldMove(idx, pDir.x * spd, pDir.z * spd, false, false, false);
                     CheckStall(t, pPos, dt);
                     return;
                 }
