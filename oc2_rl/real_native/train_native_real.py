@@ -1542,8 +1542,6 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             op_counts = np.zeros(5, dtype=np.int64)
             changed_sum = 0.0
             changed_cnt = 0
-            z_eff_sync = np.zeros_like(term_cs_sync)
-            chg_sync = [np.zeros((T, E), dtype=np.float32) for _ in cur_slices] if factored_cur else []
             buf.final_v_ext.fill(0.0)
             buf.final_v_int.fill(0.0)
             trunc_eval_meta: List[Tuple[int, int]] = []  # (t, b)
