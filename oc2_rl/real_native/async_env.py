@@ -388,11 +388,14 @@ def _async_shard_main(
         cur_assigned_scene = str(init_scenes[loc_i])
         eps_on_scene = 1
         obs_pair = None
-        while not stop_evt.is_set():
+        _gstop = os.environ.get("OC2_GLOBAL_STOP_FILE", "/tmp/oc2_stop_all")
+        while not stop_evt.is_set() and not (_gstop and os.path.exists(_gstop)):
             try:
                 obs_pair = env.reset(scene=cur_assigned_scene)
                 break
             except Exception as e:
+                if stop_evt.is_set() or (_gstop and os.path.exists(_gstop)):
+                    break
                 print(f"[AsyncShard {shard_idx} env={g_i}] initial boot retry after error: {e}", flush=True)
                 time.sleep(2.0)
         if stop_evt.is_set() or obs_pair is None:
@@ -768,10 +771,11 @@ class AsyncNativeV4Pool:
         """Wait until at least `min_ready` (default: all E) envs finish cold boot."""
         target = self.num_envs if min_ready is None else int(min_ready)
         t0 = time.time()
+        _gstop = os.environ.get("OC2_GLOBAL_STOP_FILE", "/tmp/oc2_stop_all")
         while time.time() - t0 < timeout:
             if self._server_error is not None:
                 raise RuntimeError(f"GPU Inference Server crashed during boot: {self._server_error}") from self._server_error
-            if os.path.exists("/tmp/oc2_stop_all"):
+            if _gstop and os.path.exists(_gstop):
                 return len(self.booted_curiosities)
             if len(self.booted_curiosities) >= target:
                 return len(self.booted_curiosities)

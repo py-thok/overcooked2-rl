@@ -427,8 +427,9 @@ class OC2NativeRealEnv:
 
     def _spawn_process(self) -> None:
         self.close(release_port=False, for_respawn=True)
-        if self._closing or os.path.exists("/tmp/oc2_stop_all"):
-            raise RuntimeError("Env closing or /tmp/oc2_stop_all detected — aborting spawn cleanly")
+        _gstop = os.environ.get("OC2_GLOBAL_STOP_FILE", "/tmp/oc2_stop_all")
+        if self._closing or (_gstop and os.path.exists(_gstop)):
+            raise RuntimeError(f"Env closing or {_gstop} detected — aborting spawn cleanly")
         self._rotate_port_if_stuck()
         self._eps_since_spawn = 0
         self._spawn_time = time.time()

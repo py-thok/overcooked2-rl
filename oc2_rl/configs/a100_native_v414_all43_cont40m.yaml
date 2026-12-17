@@ -28,14 +28,14 @@ env:
   game_dir: /home/coder/oc2_linux
   obs_version: v414
   sk_augment: true
-  num_envs: 72
-  base_port: 8810
-  port_max: 10610
+  num_envs: 64
+  base_port: 11810
+  port_max: 13610
   max_skill_dt: 1.8
   skill_timescale: 2.0
   async_mode: true
   use_subproc: true
-  num_proc_shards: 18
+  num_proc_shards: 16
   max_batch_wait_ms: 4.0
   max_steps: 2500
   d4_augment: true

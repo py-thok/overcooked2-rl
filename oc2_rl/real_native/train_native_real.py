@@ -727,10 +727,11 @@ def train_native(cfg: Dict[str, Any]) -> str:
 
     try:
         for upd in range(start_upd, num_updates + 1):
+            _gstop = os.environ.get("OC2_GLOBAL_STOP_FILE", "/tmp/oc2_stop_all")
             if (
                 os.path.exists(stop_file)
                 or os.path.exists(os.path.join(os.path.dirname(run_dir), "STOP_ALL"))
-                or os.path.exists("/tmp/oc2_stop_all")
+                or (_gstop and os.path.exists(_gstop))
             ):
                 print(f"[NativeV4-2P] STOP detected at upd {upd}, saving & shutting down workers cleanly...", flush=True)
                 break
@@ -1461,10 +1462,11 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
         t_prev_upd = time.time()
         for upd in range(start_upd, num_updates + 1):
+            _gstop = os.environ.get("OC2_GLOBAL_STOP_FILE", "/tmp/oc2_stop_all")
             if (
                 os.path.exists(stop_file)
                 or os.path.exists(os.path.join(os.path.dirname(run_dir), "STOP_ALL"))
-                or os.path.exists("/tmp/oc2_stop_all")
+                or (_gstop and os.path.exists(_gstop))
             ):
                 print(f"[NativeV4-2P-ASYNC] STOP detected at upd {upd}, shutting down cleanly...", flush=True)
                 break
@@ -1493,7 +1495,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             while len(collected) < B_TRAJ:
                 if pool._server_error is not None:
                     raise RuntimeError(f"GPU Inference Server error: {pool._server_error}") from pool._server_error
-                if os.path.exists(stop_file) or os.path.exists("/tmp/oc2_stop_all"):
+                _gstop_w = os.environ.get("OC2_GLOBAL_STOP_FILE", "/tmp/oc2_stop_all")
+                if os.path.exists(stop_file) or (_gstop_w and os.path.exists(_gstop_w)):
                     break
                 try:
                     item = pool.ready_trajs.get(timeout=0.5)
