@@ -39,7 +39,7 @@ env:
   max_batch_wait_ms: 4.0
   max_steps: 2500
   d4_augment: true
-  max_rss_mb: 1750.0
+  max_rss_mb: 1550.0
   episodes_per_scene: 1
   pin_cores: false
   fake_nprocs: 2

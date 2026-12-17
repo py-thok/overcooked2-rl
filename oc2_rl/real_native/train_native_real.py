@@ -2183,22 +2183,25 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 if upd % 200 == 0:
                     torch.save(ckpt, os.path.join(run_dir, f"ckpt_upd_{upd:05d}.pt"))
     finally:
-        if archive_pool is not None:
-            archive_pool.shutdown(wait=True)
-        torch.save(
-            {
-                "model": agent.state_dict(),
-                "rnd": rnd.state_dict(),
-                "plr": plr.state_dict() if plr is not None else None,
-                "adv_ext_rms": adv_ext_rms.state_dict(),
-                "adv_int_rms": adv_int_rms.state_dict(),
-                "update": upd if "upd" in locals() else start_upd - 1,
-                "global_steps": global_steps,
-                "cfg": cfg,
-            },
-            os.path.join(run_dir, "final.pt"),
-        )
-        pool.close()
+        try:
+            if archive_pool is not None:
+                archive_pool.shutdown(wait=True)
+            os.makedirs(run_dir, exist_ok=True)
+            torch.save(
+                {
+                    "model": agent.state_dict(),
+                    "rnd": rnd.state_dict(),
+                    "plr": plr.state_dict() if plr is not None else None,
+                    "adv_ext_rms": adv_ext_rms.state_dict(),
+                    "adv_int_rms": adv_int_rms.state_dict(),
+                    "update": upd if "upd" in locals() else start_upd - 1,
+                    "global_steps": global_steps,
+                    "cfg": cfg,
+                },
+                os.path.join(run_dir, "final.pt"),
+            )
+        finally:
+            pool.close()
     return run_dir
 
 

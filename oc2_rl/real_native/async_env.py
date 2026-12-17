@@ -771,6 +771,8 @@ class AsyncNativeV4Pool:
         while time.time() - t0 < timeout:
             if self._server_error is not None:
                 raise RuntimeError(f"GPU Inference Server crashed during boot: {self._server_error}") from self._server_error
+            if os.path.exists("/tmp/oc2_stop_all"):
+                return len(self.booted_curiosities)
             if len(self.booted_curiosities) >= target:
                 return len(self.booted_curiosities)
             time.sleep(0.25)
