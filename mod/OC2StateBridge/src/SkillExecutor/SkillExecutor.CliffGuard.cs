@@ -186,7 +186,7 @@ namespace OC2StateBridge
                 // so NavigateToward's unit-circle turn solver cleanly enters & negotiates 1.20m 90-deg corners
                 // without reversing upstream into a stall loop before the bend!
                 float eSpd = effVelXZ.magnitude;
-                if (eSpd > 1.8f && !(rbVelXZ.magnitude <= 1.5f && StateExtractor.IsTravelatorCoastSafeAhead(pPos, liveTv, lm, om, 1.05f)))
+                if (eSpd > 1.8f && !(rbVelXZ.magnitude <= 1.5f && StateExtractor.IsTravelatorCoastSafeAhead(pPos, liveTv, lm, om, 1.05f, true)))
                 {
                     Vector3 eDir = effVelXZ / eSpd;
                     Vector3 ePerp = new Vector3(-eDir.z, 0f, eDir.x);
@@ -611,12 +611,22 @@ namespace OC2StateBridge
             //    while TryApplyMomentumBrake stays at <=1.05m so it never causes pre-corner stall ping-pong!).
             int lmT, omT;
             StateExtractor.GetPhysicsMasks(out lmT, out omT);
+            bool liveOnBelt = (pgo == null) || (GetLiveChefTravelatorVel(pgo, Vector2.zero).sqrMagnitude > 1.0f);
             float coastHorizon = (tvMag >= 3.5f) ? 1.40f : 1.05f;
-            bool trackSafe = (tvMag >= 1.8f) && StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmT, omT, coastHorizon);
+            bool trackSafe = liveOnBelt && (tvMag >= 1.8f) && StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmT, omT, coastHorizon, true);
             if (preferCoast && trackSafe && cosBelt > 0.25f)
             {
                 outDir = Vector3.zero;
                 outScale = 0f;
+                return;
+            }
+            if (!liveOnBelt)
+            {
+                // Chef's feet are still on static floor (ProbeCellFast 0.24m SphereCast only grazed an adjacent
+                // belt edge while SurfaceMovable.GetVelocity() == 0): walk normally onto the belt instead of
+                // outputting (0,0) coast or stalling on a phantom belt!
+                outDir = desiredDir;
+                outScale = 1.0f;
                 return;
             }
 
@@ -643,7 +653,9 @@ namespace OC2StateBridge
                     }
                 }
             }
-            // Fallback: coast if verified safe, else on a fast belt never fall through to an 11 m/s downstream launch!
+            // Fallback: coast if verified safe; if downstream cannot safely coast or accelerate, return zero-scale
+            // (rejected by IsSafeEffectiveMove when !trackSafe) so NavigateToward's steering solver picks a safe
+            // turning heading instead of silently reversing 180-deg backwards into an infinite stall loop!
             if (trackSafe && cosBelt > 0.25f)
             {
                 outDir = Vector3.zero;
@@ -651,8 +663,8 @@ namespace OC2StateBridge
             }
             else if (tvMag >= 2.5f && cosBelt > 0.35f)
             {
-                outDir = new Vector3(-(tv.x / tvMag), 0f, -(tv.y / tvMag));
-                outScale = 1.0f;
+                outDir = Vector3.zero;
+                outScale = 0f;
             }
         }
 
@@ -683,7 +695,7 @@ namespace OC2StateBridge
                     int lmS, omS;
                     StateExtractor.GetPhysicsMasks(out lmS, out omS);
                     float safeH = (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.05f;
-                    if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmS, omS, safeH))
+                    if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmS, omS, safeH, true))
                         return true;
                     return false;
                 }
@@ -797,57 +809,74 @@ namespace OC2StateBridge
 
         private static bool TryEscapeSinkingFloor(int idx, Vector3 pPos, int lm, int om)
         {
-            Vector3 bestEsc = Vector3.zero;
-            float bestDist = 1e9f;
-            for (int i = 0; i < 16; i++)
+            for (int pass = 0; pass < 2; pass++)
             {
-                float ang = i * 22.5f * Mathf.Deg2Rad;
-                Vector3 escDir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
-                float dSolid;
-                if (TryFindSolidEscapeDist(pPos, escDir, lm, om, out dSolid) && dSolid < bestDist)
+                bool checkShoulders = (pass == 0);
+                Vector3 bestEsc = Vector3.zero;
+                float bestDist = 1e9f;
+                for (int i = 0; i < 16; i++)
                 {
-                    bestDist = dSolid;
-                    bestEsc = escDir;
+                    float ang = i * 22.5f * Mathf.Deg2Rad;
+                    Vector3 escDir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
+                    float dSolid;
+                    if (TryFindSolidEscapeDist(pPos, escDir, lm, om, out dSolid, checkShoulders) && dSolid < bestDist)
+                    {
+                        bestDist = dSolid;
+                        bestEsc = escDir;
+                    }
                 }
-            }
-            if (bestDist < 1e8f)
-            {
-                InputInjector.ApplyWorldMove(idx, bestEsc.x, bestEsc.z, false, false, false);
-                return true;
+                if (bestDist < 1e8f)
+                {
+                    InputInjector.ApplyWorldMove(idx, bestEsc.x, bestEsc.z, false, false, false);
+                    return true;
+                }
             }
             return false;
         }
 
-        private static bool TryFindSolidEscapeDist(Vector3 pPos, Vector3 dir, int lm, int om, out float distOut)
+        private static bool TryFindSolidEscapeDist(Vector3 pPos, Vector3 dir, int lm, int om, out float distOut, bool checkShoulders = true)
         {
             distOut = 1e9f;
             if (dir.x * dir.x + dir.z * dir.z < 1e-4f) return false;
             float fy;
-            // Scan up to 4.80m in fine 0.40m steps across a CONNECTED sinking stepping-stone / bridge to find the
-            // nearest non-sinking solid island edge. Require immediate contact at 0.40m and at most a single <=0.40m
-            // seam (< chef capsule radius) so chefs NEVER leap across wide open acid/water chasms toward distant islands!
-            float probeY = pPos.y + 0.75f;
-            int voidStreak = 0;
-            for (int step = 1; step <= 12; step++)
+            // Scan up to 6.40m in fine 0.40m steps across a CONNECTED sinking stepping-stone / bridge to find the
+            // nearest non-sinking solid island edge. Pass `pPos.y` (NOT `pPos.y + 0.75f`!) as `refY` because
+            // `HasExactFloorPointWithCol` already casts down from `refY + 1.05f` with a +-0.90m acceptance window;
+            // passing elevated `refY` blinded downward escape onto stairs/landings! Never allow full-step void gaps
+            // (`>=0.40m`) so chefs never swerve off the side of a narrow sinking rock finger into acid!
+            Vector3 perp = new Vector3(-dir.z, 0f, dir.x);
+            for (int step = 1; step <= 16; step++)
             {
                 float d = step * 0.40f;
-                Vector3 pt = new Vector3(pPos.x + dir.x * d, probeY, pPos.z + dir.z * d);
-                if (StateExtractor.TryGetFloorY(pt, probeY, lm, out fy) &&
-                    fy >= pPos.y - 0.35f &&
+                Vector3 pt = new Vector3(pPos.x + dir.x * d, pPos.y, pPos.z + dir.z * d);
+                if (StateExtractor.TryGetFloorY(pt, pPos.y, lm, out fy) &&
+                    fy >= pPos.y - 0.55f &&
                     !StateExtractor.HasSolidObstacleAtPublic(pt, fy, om) &&
                     !IsOpenChasmPoint(new Vector3(pt.x, fy, pt.z), fy, lm, om))
                 {
                     distOut = d;
                     return true;
                 }
-                if (StateExtractor.HasAnyFloorIncludingSinking(pt, probeY, lm))
+                bool hasCont = StateExtractor.HasAnyFloorIncludingSinking(pt, pPos.y, lm);
+                if (!hasCont && step > 1)
                 {
-                    voidStreak = 0;
+                    // Allow at most a narrow <=0.36m docking seam (both sides bridged within +-0.18m).
+                    Vector3 pPrev = new Vector3(pPos.x + dir.x * (d - 0.18f), pPos.y, pPos.z + dir.z * (d - 0.18f));
+                    Vector3 pNext = new Vector3(pPos.x + dir.x * (d + 0.18f), pPos.y, pPos.z + dir.z * (d + 0.18f));
+                    hasCont = StateExtractor.HasAnyFloorIncludingSinking(pPrev, pPos.y, lm) &&
+                              StateExtractor.HasAnyFloorIncludingSinking(pNext, pPos.y, lm);
                 }
-                else
+                if (!hasCont) break;
+                if (checkShoulders && step == 1)
                 {
-                    voidStreak++;
-                    if (step == 1 || voidStreak >= 2) break;
+                    // Verify +-0.18m shoulders at 0.40m so escape stays squarely on a narrow sinking rock bridge!
+                    Vector3 pL = new Vector3(pt.x + perp.x * 0.18f, pPos.y, pt.z + perp.z * 0.18f);
+                    Vector3 pR = new Vector3(pt.x - perp.x * 0.18f, pPos.y, pt.z - perp.z * 0.18f);
+                    if (!StateExtractor.HasAnyFloorIncludingSinking(pL, pPos.y, lm) ||
+                        !StateExtractor.HasAnyFloorIncludingSinking(pR, pPos.y, lm))
+                    {
+                        break;
+                    }
                 }
             }
             return false;
@@ -856,7 +885,8 @@ namespace OC2StateBridge
         private static bool IsSafeEscapeFromSinking(Vector3 pPos, Vector3 dir, int lm, int om)
         {
             float dummy;
-            return TryFindSolidEscapeDist(pPos, dir, lm, om, out dummy);
+            if (TryFindSolidEscapeDist(pPos, dir, lm, om, out dummy, true)) return true;
+            return TryFindSolidEscapeDist(pPos, dir, lm, om, out dummy, false);
         }
 
         internal static bool IsSafeEscapeFromSinkingPublic(Vector3 pPos, Vector3 dir, int lm, int om)

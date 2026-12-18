@@ -469,8 +469,9 @@ namespace OC2StateBridge
                     float tFy; Vector2 tTv;
                     byte tFl = StateExtractor.ProbeCellFast(pPos, pPos.y, tlm, tom, out tFy, out tTv);
                     tTv = GetLiveChefTravelatorVel(pgo, ((tFl & 16) != 0) ? tTv : Vector2.zero);
+                    float throwCoastH = (tTv.sqrMagnitude >= 12.25f) ? 2.65f : 1.85f;
                     bool unsafeThrowBelt = (tTv.sqrMagnitude > 1.0f) &&
-                        !StateExtractor.IsTravelatorCoastSafeAhead(pPos, tTv, tlm, tom, 1.85f);
+                        !StateExtractor.IsTravelatorCoastSafeAhead(pPos, tTv, tlm, tom, throwCoastH);
                     bool unsafeThrowPlat = false;
                     if (!unsafeThrowBelt && (StateExtractor.HasActiveMovingFloors() || StateExtractor.HasPilotPlatforms()))
                     {

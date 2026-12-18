@@ -40,10 +40,10 @@ namespace OC2StateBridge
                         ok = SkillExecutor.IsSafeEscapeFromSinkingPublic(pos, dir, lm, om);
                     else if (onLedgeLip)
                     {
-                        Vector3 recPt = new Vector3(pos.x + dir.x * 0.45f, pos.y + 0.50f, pos.z + dir.z * 0.45f);
+                        Vector3 recPt = new Vector3(pos.x + dir.x * 0.45f, pos.y, pos.z + dir.z * 0.45f);
                         float rFy;
-                        ok = TryGetFloorY(recPt, pos.y + 0.50f, lm, out rFy) &&
-                             rFy >= pos.y - 0.35f &&
+                        ok = TryGetFloorY(recPt, pos.y, lm, out rFy) &&
+                             rFy >= pos.y - 0.55f &&
                              !HasSolidObstacleAtPublic(recPt, rFy, om) &&
                              !IsPointOpenChasm(new Vector3(recPt.x, rFy, recPt.z), rFy, lm, om);
                     }
@@ -391,7 +391,7 @@ namespace OC2StateBridge
             pInt = 0;
             pWrk = 0;
             pThr = 0;
-            if (heldNow || isFlying || onFire || go == null) return;
+            if (heldNow || isFlying || onFire || go == null || hostKind == "bin") return;
             PlacementContext pctx = new PlacementContext(PlacementContext.Source.Player);
 
             bool sameIsland = (_reachAlias[1] == 0);

@@ -745,11 +745,12 @@ namespace OC2StateBridge
 
         /// <summary>
         /// Pure-physics travelator coasting guard: verifies whether coasting `(0,0)` along `liveTv` stays strictly
-        /// on safe floor (or stops safely against a real solid barrier/wall) for `horizon` meters (`1.05m` during
-        /// active navigation so chefs cleanly enter 1.20m single-tile 90-deg bends before pivoting; `1.55m` when idle).
-        /// Never assumes an unprotected 90-deg corner tile will pivot a 5 m/s passive chef without an outer wall!
+        /// on safe floor (or stops safely against a real solid barrier/wall) for `horizon` meters.
+        /// When `allowTurnPivot=true` (active navigation), recognizes a connected 90-deg turning Travelator tile
+        /// `0.35-0.75m` ahead whose outgoing leg is chasm-free (while still requiring solid floor >=0.90m straight ahead
+        /// so the chef enters the turning tile cleanly without ever overshooting its far outer rim).
         /// </summary>
-        public static bool IsTravelatorCoastSafeAhead(Vector3 pPos, Vector2 liveTv, int landscapeMask, int obstacleMask, float horizon = 1.55f)
+        public static bool IsTravelatorCoastSafeAhead(Vector3 pPos, Vector2 liveTv, int landscapeMask, int obstacleMask, float horizon = 1.55f, bool allowTurnPivot = false)
         {
             float tv2 = liveTv.sqrMagnitude;
             if (tv2 <= 1.0f) return false;
@@ -761,7 +762,7 @@ namespace OC2StateBridge
             if (TryGetFloorY(pPos, pPos.y, landscapeMask, out fy0)) baseY = fy0;
 
             float wallDist = DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), tvDir, horizon + 0.10f, baseY, obstacleMask);
-            float[] checkDists = new float[] { 0.35f, 0.70f, 1.05f, 1.35f, 1.65f, 1.95f };
+            float[] checkDists = new float[] { 0.35f, 0.70f, 1.05f, 1.35f, 1.65f, 1.95f, 2.30f, 2.65f };
             for (int i = 0; i < checkDists.Length; i++)
             {
                 float d = checkDists[i];
@@ -774,6 +775,35 @@ namespace OC2StateBridge
                     // +-0.16m shoulder check catches off-center drift near side cliffs without rejecting 1.20m belt lanes.
                     if (IsPointOpenChasm(new Vector3(q.x + perp.x * 0.16f, baseY, q.z + perp.z * 0.16f), baseY, landscapeMask, obstacleMask)) return false;
                     if (IsPointOpenChasm(new Vector3(q.x - perp.x * 0.16f, baseY, q.z - perp.z * 0.16f), baseY, landscapeMask, obstacleMask)) return false;
+                }
+                if (allowTurnPivot && i <= 1 && (tvMag < 3.5f || wallDist <= 1.45f))
+                {
+                    float qFy; Vector2 qTv;
+                    byte qFl = ProbeCellFast(q, baseY, landscapeMask, obstacleMask, out qFy, out qTv);
+                    if ((qFl & 16) != 0 && qTv.sqrMagnitude > 1.0f)
+                    {
+                        float qMag = qTv.magnitude;
+                        Vector3 qDir = new Vector3(qTv.x / qMag, 0f, qTv.y / qMag);
+                        if (tvDir.x * qDir.x + tvDir.z * qDir.z < 0.70f)
+                        {
+                            // Connected 90-deg travelator bend right ahead: safe to ride onto the turning tile
+                            // while >=0.90m of solid floor still separates us from any outer chasm (lets chef reach
+                            // the turning tile center without premature inner-corner cutting!) AND the outgoing
+                            // perpendicular leg (with +-0.20m shoulders) is chasm-free!
+                            Vector3 qPerp = new Vector3(-qDir.z, 0f, qDir.x);
+                            bool frontClear = (0.90f > wallDist) ||
+                                !IsPointOpenChasm(new Vector3(pPos.x + tvDir.x * 0.90f, baseY, pPos.z + tvDir.z * 0.90f), baseY, landscapeMask, obstacleMask);
+                            Vector3 out1 = new Vector3(q.x + qDir.x * 0.55f, qFy, q.z + qDir.z * 0.55f);
+                            if (frontClear &&
+                                !IsPointOpenChasm(out1, qFy, landscapeMask, obstacleMask) &&
+                                !IsPointOpenChasm(new Vector3(out1.x + qPerp.x * 0.20f, qFy, out1.z + qPerp.z * 0.20f), qFy, landscapeMask, obstacleMask) &&
+                                !IsPointOpenChasm(new Vector3(out1.x - qPerp.x * 0.20f, qFy, out1.z - qPerp.z * 0.20f), qFy, landscapeMask, obstacleMask) &&
+                                !IsPointOpenChasm(new Vector3(q.x + qDir.x * 1.05f, qFy, q.z + qDir.z * 1.05f), qFy, landscapeMask, obstacleMask))
+                            {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
             return true;

@@ -157,6 +157,22 @@ namespace OC2StateBridge
             }
         }
 
+        /// <summary>
+        /// Pure-geometry diagonal corner-pinch check: a chef standing diagonally (`|dx|>0.65 && |dz|>0.65`)
+        /// behind TWO touching solid counters/walls at `(goal.x, stand.z)` and `(stand.x, goal.z)` cannot
+        /// reach through the sealed corner seam in Overcooked! 2 (e.g. 4-side-enclosed `+` conveyor junctions
+        /// and corner rubbish bins in s_city_h8). Zero PhysX cost for any cardinally-adjacent stand cell.
+        /// </summary>
+        private static bool IsDiagonalCornerPinched(Vector3 standPos, Vector3 goalPos, int obstacleMask)
+        {
+            float adx = Mathf.Abs(goalPos.x - standPos.x);
+            float adz = Mathf.Abs(goalPos.z - standPos.z);
+            if (adx <= 0.65f || adz <= 0.65f) return false;
+            float baseY = standPos.y;
+            return HasSolidObstacleAt(new Vector3(goalPos.x, baseY, standPos.z), baseY, obstacleMask) &&
+                   HasSolidObstacleAt(new Vector3(standPos.x, baseY, goalPos.z), baseY, obstacleMask);
+        }
+
         private static bool CellsNearSigned(System.Collections.Generic.Dictionary<long, float> cells,
             System.Collections.Generic.Dictionary<long, int> firstPortals, bool directOnly,
             Vector3 p, float rMin, float rMax, float minDy, float maxDy, out long bestKey, bool checkChasm = false)
@@ -188,7 +204,8 @@ namespace OC2StateBridge
                     float d2 = ex * ex + ez * ez;
                     if (d2 >= rMin2 && d2 <= rMax2 && d2 < bestD2)
                     {
-                        if (checkChasm && d2 > 0.9025f && IsGoalAcrossOpenChasm(new Vector3(cx, kv.Value, cz), p, lm, om))
+                        Vector3 cPos = new Vector3(cx, kv.Value, cz);
+                        if (checkChasm && (IsDiagonalCornerPinched(cPos, p, om) || (d2 > 0.9025f && IsGoalAcrossOpenChasm(cPos, p, lm, om))))
                             continue;
                         bestD2 = d2;
                         bestKey = kv.Key;
@@ -219,7 +236,8 @@ namespace OC2StateBridge
                     float d2 = ex * ex + ez * ez;
                     if (d2 >= rMin2 && d2 <= rMax2 && d2 < bestD2)
                     {
-                        if (checkChasm && d2 > 0.9025f && IsGoalAcrossOpenChasm(new Vector3(cx, fy, cz), p, lm, om))
+                        Vector3 cPos = new Vector3(cx, fy, cz);
+                        if (checkChasm && (IsDiagonalCornerPinched(cPos, p, om) || (d2 > 0.9025f && IsGoalAcrossOpenChasm(cPos, p, lm, om))))
                             continue;
                         bestD2 = d2;
                         bestKey = k;
@@ -427,7 +445,8 @@ namespace OC2StateBridge
                     float d2 = ex * ex + ez * ez;
                     if (d2 > innerMax2 && d2 <= rMax2)
                     {
-                        if (!checkChasm || !IsGoalAcrossOpenChasm(new Vector3(cx, fy, cz), p, lm, om))
+                        Vector3 cPos = new Vector3(cx, fy, cz);
+                        if (!checkChasm || (!IsDiagonalCornerPinched(cPos, p, om) && !IsGoalAcrossOpenChasm(cPos, p, lm, om)))
                             return true;
                     }
                 }
@@ -932,7 +951,8 @@ namespace OC2StateBridge
                 float dG = Mathf.Sqrt((wx - goalPos.x) * (wx - goalPos.x) + (wz - goalPos.z) * (wz - goalPos.z));
                 if (dyG >= minDy && dyG <= maxDy && dG <= maxR)
                 {
-                    bool acrossChasm = (!walkOntoGoal && IsGoalAcrossOpenChasm(new Vector3(wx, cy, wz), goalPos, lmR, omR));
+                    Vector3 wPos = new Vector3(wx, cy, wz);
+                    bool acrossChasm = (!walkOntoGoal && (IsDiagonalCornerPinched(wPos, goalPos, omR) || IsGoalAcrossOpenChasm(wPos, goalPos, lmR, omR)));
                     if (!acrossChasm)
                     {
                         if (dG <= tightR && curCost < bestGoalCost)

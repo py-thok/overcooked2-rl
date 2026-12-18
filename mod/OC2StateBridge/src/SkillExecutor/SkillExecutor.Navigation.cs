@@ -295,10 +295,11 @@ namespace OC2StateBridge
                 // an inner 90-deg chasm corner!), else search all 12 unit-circle compensated headings.
                 if (!foundSteer && !onSinkingNow && hasTravNow)
                 {
+                    bool liveBeltNav = (GetLiveChefTravelatorVel(pgo, Vector2.zero).sqrMagnitude > 1.0f);
                     float tvMagNav = tv.magnitude;
                     float cosBeltNav = (tvMagNav > 1e-3f) ? ((desiredDir.x * tv.x + desiredDir.z * tv.y) / tvMagNav) : 0f;
-                    if (tv.sqrMagnitude > 1.0f && cosBeltNav > -0.35f &&
-                        StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lm, om, (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.15f))
+                    if (liveBeltNav && tv.sqrMagnitude > 1.0f && cosBeltNav > -0.35f &&
+                        StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lm, om, (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.15f, true))
                     {
                         dir = Vector3.zero;
                         moveScale = 0f;
@@ -354,10 +355,10 @@ namespace OC2StateBridge
                         {
                             float ang = i * 45f * Mathf.Deg2Rad;
                             Vector3 bDir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
-                            Vector3 bPt = new Vector3(pPos.x + bDir.x * 0.45f, pPos.y + 0.50f, pPos.z + bDir.z * 0.45f);
+                            Vector3 bPt = new Vector3(pPos.x + bDir.x * 0.45f, pPos.y, pPos.z + bDir.z * 0.45f);
                             float bFy;
-                            if (StateExtractor.TryGetFloorY(bPt, pPos.y + 0.50f, lm, out bFy) &&
-                                bFy >= pPos.y - 0.35f &&
+                            if (StateExtractor.TryGetFloorY(bPt, pPos.y, lm, out bFy) &&
+                                bFy >= pPos.y - 0.55f &&
                                 !StateExtractor.HasSolidObstacleAtPublic(bPt, bFy, om) &&
                                 !IsOpenChasmPoint(new Vector3(bPt.x, bFy, bPt.z), bFy, lm, om))
                             {
@@ -375,9 +376,9 @@ namespace OC2StateBridge
                     }
                     // Standing on a fast travelator: prefer safe belt coasting `(0,0)` if ahead is safe;
                     // otherwise counter-steer against the belt ONLY when verified safe (never blindly dive backward!).
-                    if (hasTravNow && tv.sqrMagnitude > 1.0f)
+                    if (hasTravNow && tv.sqrMagnitude > 1.0f && GetLiveChefTravelatorVel(pgo, Vector2.zero).sqrMagnitude > 1.0f)
                     {
-                        if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lm, om, (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.15f))
+                        if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lm, om, (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.15f, true))
                         {
                             InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
                             CheckStall(t, pPos, dt);
@@ -385,9 +386,12 @@ namespace OC2StateBridge
                         }
                         float tmag = tv.magnitude;
                         Vector3 revT = new Vector3(-tv.x / tmag, 0f, -tv.y / tmag);
-                        InputInjector.ApplyWorldMove(idx, revT.x, revT.z, false, false, false);
-                        CheckStall(t, pPos, dt);
-                        return;
+                        if (IsSafeEffectiveMove(pPos, revT, tv, runSpd, 1.0f, false, pgo, true))
+                        {
+                            InputInjector.ApplyWorldMove(idx, revT.x, revT.z, false, false, false);
+                            CheckStall(t, pPos, dt);
+                            return;
+                        }
                     }
                     StopStalled(idx, t);
                     return;
