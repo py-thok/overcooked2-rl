@@ -1,11 +1,11 @@
 # 05 — 架构演进史、版本变更录与历史 Bug 根因档案库
 
-> **文档定位**：本文件集中保存项目的全部历史演进、版本变更记录、旧版缺陷分析、性能演进对照与历史 Bug 根因库。主线文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 始终仅描述当前最新架构（v4.11），不再混杂历史叙述。
-> **最后更新**：2026-12-15
+> **文档定位**：本文件集中保存项目的全部历史演进、版本变更记录、旧版缺陷分析、性能演进对照与历史 Bug 根因库。主线文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 始终仅描述当前最新架构（v4.14），不再混杂历史叙述。
+> **最后更新**：2026-12-22
 
 ---
 
-## 1. 项目代际演进总览（v1 → v4.6）
+## 1. 项目代际演进总览（v1 → v4.14）
 
 | 代际 | 核心范式 | 已验证的阶段性结论 | 暴露的本质缺陷 / 驱动下一代演进的原因 |
 | :--- | :--- | :--- | :--- |
@@ -20,7 +20,10 @@
 | **v4.5** | 逐厨师 PhysX 泛洪可达性门控 `p_int / p_wrk / p_thr` + `raw_ok` 8 方向安全位 + PLR 步数归一化 + 训练监控面板 | `s_rapids_2_1` stall 31.5% → 3.9%，`s_balloon_2_2` 27.3% → 4.3%；RAW_MOVE 17–24% 被掩码 | 可达性阈值（`1.45m / 4.4m`）与防坠崖探针（零半径）在窄接缝上互相矛盾，形成空气墙；本地 A\* 窗口绕不过 9.6m 长吧台；投掷射程被截断在 4.4m；动态摆渡台面被挤出 Token |
 | **v4.6** | 可达性单一真值源（`1.85m / 7.6m`、`0.24m` 探针、窄缝桥接）+ 全局 BFS 兜底 + 真实抛物线投掷 + 队友投掷 + QK-Norm/Soft-cap | 解决空气墙、跨河投掷、Lipschitz KL 爆炸与短视界信用分配 | 72 路扩容后暴露出 `RAW_MOVE` 扁平熵套利、Mono WAPI 僵死、Client 1 帧滞后与多关物理盲点 |
 | **v4.7–v4.9** | 分层去偏 `RAW_MOVE` 熵 + 原生 C 启动/孤儿看门狗 + `Monitor` 替换 WAPI + 服务端零滞后真值源 + `Phase 1/2` 结算宽限 + 自动垂直电梯/传送带缩放 + Bridge 18 模块拆分（`fcea6f3`） | 72 路长跑至 22M 步零僵尸残留；37 项单测全过；单大类拆分为 `StateExtractor/`（8）与 `SkillExecutor/`（4） | pre-`fcea6f3` 22M 训练仍留 `s_dynamic_stage_02` 275 坠落与 9 个 0 分关 |
-| **v4.11（当前）** | `0.52m` 精确窄缝 + 伽利略移动地板前瞻 + 2D 墙滑角守卫 + 全局居中 Dijkstra + 传送门实墙直通门控 + 跨鸿沟掩码同源 + 阻尼动量刹车 + 胶囊拐角脱困 + `HasSafeFloorBeneath` | 全 9 个 0 分关 + 3 个非回归关 **12/12 实机 PASS**；`s_dynamic_stage_02` 180 步随机策略由 275 坠落降至 **0 坠落（0.00% incap）** | 当前生产主线，进入全战役 43 关 72 路从零重训（详见 [learn/03](./learn/03_zero_score_bridge_geometry_audit.md)） |
+| **v4.11** | `0.52m` 精确窄缝 + 伽利略移动地板前瞻 + 2D 墙滑角守卫 + 全局居中 Dijkstra + 传送门实墙直通门控 + 跨鸿沟掩码同源 + 阻尼动量刹车 + 胶囊拐角脱困 + `HasSafeFloorBeneath` | 全 9 个 0 分关 + 3 个非回归关 **12/12 实机 PASS**；`s_dynamic_stage_02` 180 步随机策略由 275 坠落降至 **0 坠落（0.00% incap）** | 后续 72 路长跑暴露启动/停机线程安全、v413 意图缺失与 v414 顺序依赖刷分面（详见 [learn/03](./learn/03_zero_score_bridge_geometry_audit.md)） |
+| **v4.12** | CUDA Graph actor-only 推理（固定 buckets 8/16/24/32/48 + Gumbel-Max 无分支采样）+ fp16/SDPA learner + 零泄漏停机（`Monitor` 替换 WaitHandle、`HardExit` libc `_exit`、后台线程禁 BepInEx Logger）+ 冷启动信号量/预关旧进程 + 两遍零 PhysX 可达性 + 纯物理传送带/移动平台/持物电梯传送门修复 | 72 路启动/重启不再因后台日志 SIGSEGV、Loading 扫描与 boot_sem 队列崩溃；单步推理延迟显著降低；`StateServer` 无 WaitHandle 泄漏 | 实体特征仍为逐 IngSlot 索引（`D_ENT=64`），无队友意图信号，且顺序依赖带来组合刷分面 |
+| **v4.13** | 厨师意图 Token（`D_ENT 64→72`）+ 可选 SIL 成功回放（`sil.py`，含 `frontier` 场景过滤器）+ 独立 `gae_lambda_ext` + 温启动尾维零填充手术（`adapt_state_dict_for_warm_start`） | 两个无共享策略演员可直接看到队友最新目标/技能/方向/状态；困难关偶发成功轨迹可被 MC 回放；v4.12 检查点可函数保持温启到 72 维；SIL 前沿过滤覆盖未破冰 holdout | 顺序依赖特征仍导致 Mixer 125 状态组合盆地刷分与双用途厨具倒料回退；跨通道好奇心存在笛卡尔复活；PopArt 回报尺度在 EV 差异下膨胀优势 |
+| **v4.14（当前）** | `obs_version=v414`（`D_ENT=184` 无损时序槽张量 `72..183` + S_K 不变节点摘要）+ 无参数 44 维 `ThermometerPairwiseKernel` / `RelationalPairModule`（Actor+Critic）+ 每回合 S_K 槽置换增广 + 四通道单调高水位好奇心（`FactoredRNDModule` / `FactoredEpisodicNoveltyTracker`）+ `episodic_int` + EV 去偏优势尺度（`RunningAdvantageRMS`）+ 平台登板/同父 `MovingFloor` 映射 + 楼梯过冲/沉地逃逸/墙角夹/传送带护栏 | 实体与好奇心严格 S_K × D4 不变；零先验跨通道关系核；组合刷分盆地压缩；EV 尺度修正；72 路 `160 × 96` 环池（`≈1.16 GiB`）、`max_policy_lag=6`、`max_batch_wait_ms=4.0`、CUDA Graph；65 项离线单测 | 当前生产主线（43 关 22M 步 → 40M 温热续训，`a100_native_v414_all43_cont40m.yaml`） |
 
 ---
 
@@ -120,7 +123,7 @@
   - 这两类需要的是探索与信用分配上的改进。
 - **训练**：从零重训至 `upd 5088`（10.42M 步，`a100_native_v45_all43_20261212_153952`）后平滑停机并保存 `final.pt` 供 v4.6 热续训。
 
-### 2.7 v4.5 → v4.6（当前版本）
+### 2.7 v4.5 → v4.6
 
 触发原因：v4.4 的 8M 步 run（`20261212_073710`）在 `u2376` 解锁 Tier 1 后，`cdMask` 从 0.24–0.42（均值 ≈0.33）升到 0.55–0.72；`s_rapids_2_1 / s_rapids_3_5 / s_balloon_2_2` 的 `cd = 79–95%`、`stl = 27–39%`、出餐始终为 0，`s_balloon_1_5` 单局 `stalled` 达 24.3%。随后用 v4.5 的可达性掩码 DLL 做真机 probe（同一策略、只换 DLL），定位出以下 5 个根因。
 
@@ -156,7 +159,7 @@
   - `ComputeTravelatorCompensatedMove` 修正单位化油门导致的 11 m/s 甩出；
   - 将 4398 行 `StateExtractor.cs` 与 1579 行 `SkillExecutor.cs` 按职责域拆分为 `src/StateExtractor/`（8 模块）与 `src/SkillExecutor/`（4 模块），单测增至 37 项全过。
 
-### 2.9 v4.9 → v4.11（当前版本：0 分关与动态裂地 275 坠落纯几何闭环）
+### 2.9 v4.9 → v4.11（0 分关与动态裂地 275 坠落纯几何闭环）
 
 触发原因：对 pre-`fcea6f3` 22M 步训练中 `s_dynamic_stage_02` 单局 275 坠落以及全部 9 个长期 0 出餐关执行真实 headless Unity 逐关审计与 5 轮"假设 → 修复 → 复测"闭环（完整报告见 [learn/03](./learn/03_zero_score_bridge_geometry_audit.md)）：
 
@@ -169,6 +172,42 @@
   - `TryApplyMomentumBrake` 升级为伽利略相对速度阻尼刹车（消除 2m 窄楼梯 `±6 m/s` 极限环震荡）；`IsSafeDashPath` 加坡度守卫；`NavigateToward` 加 `±0.30m` 胶囊肩宽拐角滑行脱困；`HasSafeFloorBeneath` 消除陡楼梯冲顶自然腾空的假 `falling`。
 - **最终版 DLL 实机验收**：9 个 0 分关 + 3 个非回归关（`s_wizard_3_3`、`s_wizard_5_5`、`s_dynamic_stage_02`）**12/12 全通过**，其中 `s_dynamic_stage_02` 180 步随机合法策略降至 **`0` 坠落（`0.00%` incap）**。
 - **训练**：部署最新 Python 与 `OC2StateBridge.dll` 至 `a100`，72 路全战役 43 关**从零开始重训**并建立每小时自动巡检。
+
+### 2.10 v4.11 → v4.12（`868c3cc`, `f56d223`, `7c90fb0`, `f43bace`, `cf6fac5`, `8dd3da6`, `edaba5c`）
+
+- **推理/训练性能与零泄漏停机（`868c3cc` 等）**：
+  - 新增 `_CudaGraphActorRunner`：固定 bucket `(8, 16, 24, 32, 48)` 预捕获 Actor-only CUDA Graph，pinned CPU `float16` 暂存层直读 SHM，跳过未使用的 Critic；`act_actor_only` 采用无分支 Gumbel-Max 采样并保证全空掩码行回退 `WAIT`（零 GPU→CPU 同步）；异步推理服务 `max_batch_wait_ms = 4.0`、`flush_batch = min(16, max(8, E//4))`。
+  - Learner 引入 fp16/SDPA 优化；`liboc2_cpucap.c` 增加原生启动/孤儿看门狗；`OC2_KILL_FILE` / `QUIT` 零泄漏清理；`StateServer` 纯托管 `Monitor` 替换 WAPI `WaitHandle`；`Plugin` 增加 Linux 优先 libc `_exit` 的 `HardExit`，后台线程彻底禁止调用 BepInEx Logger。
+  - 冷启动：修复 `boot_sem` 排队崩溃（预关闭旧进程、仅 spawn 阶段持有信号量、默认 `OC2_BOOT_SEM=14`）；`CollectStatus` 在 Loading 期消除 `FindObjectOfType` 并恢复安全加载轮询；可达性掩码改为两遍零 PhysX 计算；`WriteItems` 与 Collider 扫描约 20× 提速。
+- **纯几何物理修复**：
+  - `8dd3da6`：纯物理传送带运动学、缝后守卫与锐角路点处理；
+  - `edaba5c`：恢复持物状态下的电梯/传送门掩码，修复移动平台、传送带、楼梯与下沉地板坠落；
+  - 新增 `test_v412_portal_lift_held_masks_and_bridge_invariants` 等单测。
+
+### 2.11 v4.12 → v4.13（`38069f1`, `378afc6`）
+
+- **厨师意图 Token（`D_ENT 64 → 72`）**：`apply_intent_features` 把队友最新技能目标/技能类型/`WAIT`/`RAW_MOVE` 方向/`stalled` 状态以及自身最新实体目标写入实体 Token `64..71`，为两个独立演员提供纯去中心化协作信号。
+- **SIL 成功回放（可选）**：新增 [sil.py](../oc2_rl/algo/sil.py)；异步训练池在释放 SHM 槽位前把每条块拷入 per-env episode stitcher，仅保留含正外在奖励的回合，按场景保存真实得分 Top-K，用连续时间 Monte-Carlo 回报做自模仿更新（默认 `sil.enabled = false`）。`378afc6` 让 `sil.scenes: [frontier]` 跟随实时 PLR 前沿池，包含低层未破冰 holdout。
+- **训练工程**：新增独立 `gae_lambda_ext`；`adapt_state_dict_for_warm_start` 对仅尾维增大的权重做零填充（函数保持温启动，如 64→72）；新增 `test_v413_sil_intent.py`（9 项）。
+- **清理**：随后的配置清理移除 v4.13 临时 A/B 与旧 v4 配置；当前仅保留 v4.14 三份生产配置。
+
+### 2.12 v4.13 → v4.14（当前版本：`0733a30`, `2b62c65`, `d5cb6ed`, `18a6539`, `2cac753`, `124ed84`, `bd1be5c`, `ea16c2f`, `98ea88a`, `6ff6e68`）
+
+- **观测 v414（`D_ENT = 184`）**：
+  - 新增 112 维逐槽无损时序张量 `72..183`（`qty 8 + chop 8 + stg1 48 + stg2 48`），订单需求按时间顺序（由内到外反转）编码两阶段工序，消除负号编码；
+  - `28..51` 改为 S_K 不变节点多重集摘要与零位（`_finalize_v414_node_summaries`），`Globals g[21:29]` 同步改为自身节点摘要；
+  - `sk_augment = true` 每回合随机置换 `IngSlot` 标签（`slot_perm`）做 S_K 数据增广；`sk_equivariant = true` 在 Actor 与 Critic 挂接无参数 `ThermometerPairwiseKernel`（44 维成对多重集/剩余工序收缩边）与 `RelationalPairModule`（4 头 QK-Norm 边值注意力 + sender-gated 存在最大值读出 + `8·tanh` 注意力偏置）；`0733a30`/`d5cb6ed` 增加跨通道 S8 核与平台登板。
+- **四通道单调好奇心与 EV 去偏（`0733a30`, `2b62c65`, `d5cb6ed`）**：
+  - `V414_CUR_SLICES` 将 48 维状态分为切菜 `0..3` / 烹饪 `4..19` / 装盘洗碗 `20..31` / 单调拓扑 `32..47` 四通道，独立 `FactoredRNDModule` 与 `FactoredEpisodicNoveltyTracker`；各通道独立 `_seen`/kNN 环表与分量高水位 `hwm = max(prev, z)`（零笛卡尔复活、零状态回落复活）；`2b62c65` 修复双用途厨具 `utensil_mixer_01` 倒料入二阶段 `Mixer → Oven/Steamer` 的进度回退；
+  - `episodic_int: true` 在回合边界切断内在 GAE；`ev_debiased_adv: true` 用 `RunningAdvantageRMS`（慢 EMA β=0.02，下限 `0.25·σ_PopArt`）替代 PopArt 回报标准差，修正 $\sqrt{(1-\text{EV}_{\text{int}})/(1-\text{EV}_{\text{ext}})}$ 优势尺度膨胀。
+- **Bridge 与平台/地形纯物理修复**：
+  - `d5cb6ed` / `18a6539`：`PilotMovement / PilotRotation` 平台导出 `board_pos / on_mask / p_int`，新增纯物理登板状态机；修复同父级 `MovingFloor` 兄弟平台映射与 worker 软链接刷新；`StateExtractor` 导出平台 `on_mask`；
+  - `98ea88a`（2026-12-18）：修复陡楼梯过冲、下沉踏步石逃逸（`6.40m` 细扫、`refY = pPos.y`、`≤0.36m` 窄缝 + `±0.18m` 肩宽）、墙角夹持与传送带实时带面守卫。
+- **生产配置与运维**：
+  - 新增 `a100_native_v414_all43.yaml`（72 路、18 分片、22M 步）、`a100_v414_verify4.yaml`（48 路、12 分片、2M 步）与 `a100_native_v414_all43_cont40m.yaml`（从 22M 检查点温热续训至 40M，`resume_keep_step: true`，`max_rss_mb = 1750`）；
+  - `bd1be5c` 支持可配置 `OC2_GLOBAL_STOP_FILE`（默认 `/tmp/oc2_stop_all`）与端口隔离；`124ed84` 保证异步池停机清理；`ea16c2f` 恢复 40M 续训的 72 路配置；
+  - `6ff6e68`（2026-12-22）清理死代码与过期配置（删除 `bench_linux_a100.py`、旧 v4/v413/v414 A/B 配置及若干无用接口），同步部分 v4.14 文档；
+  - 新增 `test_v414_zero_prior.py`（14 项），全套离线回归 **65 项** 通过收集。
 
 ---
 
@@ -185,11 +224,13 @@
 | **CPU / GPU 利用率** | `40/64 核`，单卡 | `~26/64 核`（0 限流），双卡分离 | `~26/64 核`（0 限流），双卡分离 |
 | **有效决策视界（`T = 64`）** | `12.8s` | `42–55s` | `55–80s` |
 
-> **历史环境备忘**：A100 容器历史上因 v3 阶段未配后台看门狗且受 `Seccomp: 2` 禁止 `kill()` 限制，曾遗留旧僵尸进程（PID 124427）占用端口 `8806`；因此 v4 生产配置将端口池统一起始于 `base_port: 8810`（动态范围 `8810..9600`）以永久避开。
+> **v4.14 72 路参考规格**（`a100_native_v414_all43.yaml`）：`num_envs = 72`、`num_proc_shards = 18`（每进程 4 个独立 env 线程）、端口池 `8810..10610`、`T = 96`、`n_slots = 160`、`d_ent = 184`；稳态聚合吞吐 `~650–1200 macro/s`（`~500–900× RT`），容器内存 `~55–80 GiB / 128 GiB`（警戒线 `105 GiB`），单轮 PPO 更新 `~1.4–1.9s`，有效决策视界 `~60–90s`（详见 [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md) §3）。
+
+> **历史环境备忘**：A100 容器历史上因 v3 阶段未配后台看门狗且受 `Seccomp: 2` 禁止 `kill()` 限制，曾遗留旧僵尸进程（PID 124427）占用端口 `8806`；因此 v4 生产配置将端口池统一起始于 `base_port: 8810`（v4.11 起动态范围 `8810..9600`，v4.14 扩展至 `8810..10610`）以永久避开。
 
 ---
 
-## 4. 历史 Bug 根因档案库（`B01` – `B53`）
+## 4. 历史 Bug 根因档案库（`B01` – `B60`）
 
 每一条历史灾难均已沉淀为 [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 中的永久性不变量与自动化回归测试：
 
@@ -248,6 +289,13 @@
 | **B51** | v4.11 *(复测拦截)* | `s_wizard_3_3` 跨 `max_dt=1.0s` 边界传送落地后重新走回传送门 | `t.PrevPos` 随新宏步重置导致跨步瞬移位移丢失 | v4.11：跨宏步维护 `_wasTeleporting[2]` 与 `_teleportStartPos[2]`，落地正确报 `done` |
 | **B52** | v4.11 *(复测拦截)* | 2m 宽双侧悬崖楼梯上出现 `±6 m/s`（`0.48m`）25Hz 左右极限环剧烈震荡；下楼拐角偶发卡死 | Unity 速度给定环叠加 `-1.0` 全力反推刹车形成极限环；零半径中心射线漏检 `0.40m` 胶囊斜撞栏杆角 | v4.11：阻尼动量刹车（非紧急/双侧悬崖零速停稳 `(0,0)`）+ 陡坡禁 Dash + `StallTimer >= 0.18s` `±0.30m` 胶囊肩宽滑行脱困 |
 | **B53** | v4.11 *(复测拦截)* | `s_wizard_5_5` 陡楼梯冲顶健康落地却报 1 帧假 `ss=falling` | 爬陡楼梯垂直动量将厨师抛起 `0.6–1.3m`，落回 `y=2.0` 瞬间 `vy < -3.5`，零半径 `TrySnapToFloor(<=1.25m)` 漏检 | v4.11：`HasSafeFloorBeneath`（`0.18m` 球扫向下 `2.25m`，排除下沉板与 `RespawnCollider`） |
+| **B54** | v4.11–v4.12 | 72 路启动/重启偶发 `SIGSEGV (rc=-11)`、stuck 端口与启动排队崩溃、Loading 期崩溃 | 后台线程调用非线程安全 BepInEx Logger → `pthread_exit`；`WaitHandle`/WAPI 资源泄漏；`HardExit` 走 `Application.Quit()` 在 `GC_DONT_GC=1` 下析构死锁；`boot_sem` 跨阶段持有致排队塌缩；Loading 期 `CollectStatus` 调 `FindObjectOfType` 触发 PhysX 销毁崩溃 | v4.12：禁止后台日志 + `StateServer` 纯托管 `Monitor` + `HardExit` 优先 libc `_exit` + 预关旧进程/仅 spawn 持 `boot_sem`（默认 14）+ Loading 期零 `FindObjectOfType` 安全轮询与两遍零 PhysX 可达性（`868c3cc` 等） |
+| **B55** | v4.11–v4.12 | 高速传送带/移动平台边上被甩出或卡在缝后、锐角路点往返 | 纯物理传送带运动学前馈未覆盖缝后/锐角路点，单位化油门导致合速度过大 | v4.12（`8dd3da6`）：传送带运动学重写 + 缝后守卫 + 锐角路点处理 |
+| **B56** | v4.11–v4.14 | 持物时电梯/传送门掩码缺失；移动平台/传送带/楼梯/下沉地板坠落；陡楼梯过冲、沉地踏板逃逸落沟、墙角夹死；同父 `MovingFloor` 平台映射错乱 | 掩码未区分持物状态；运动学与逃逸扫描使用错误参考高度/距离、未校肩宽，墙角被夹；平台宿主仅按名字/首组件匹配无法区分同父兄弟 `MovingFloor` | v4.12–v4.14：恢复持物电梯/传送门掩码；`edaba5c`/`18a6539` 修复平台/楼梯/沉地坠落与兄弟平台映射；`98ea88a` 楼梯过冲、`6.40m/0.40m` `refY=pPos.y` / `≤0.36m` 缝 + `±0.18m` 肩宽沉地逃逸、墙角夹与传送带实时带面守卫 |
+| **B57** | v4.13–v4.14 | 逐 IngSlot 顺序特征形成 125 状态 Mixer 组合投料刷分盆地；双用途厨具 `utensil_mixer_01` 完成混合倒入二阶段灶时进度回退 | 实体与好奇心按 `IngSlot` 槽索引计数，对槽标签顺序 S_K 敏感；`any_mixed` 与二阶段容器状态未衔接 | v4.14：v414 槽张量按时间顺序编码两阶段工序、`28..51` 改为 S_K 不变节点多重集摘要；好奇心 `‖u‖₁/‖u‖₀` 顺序无关子空间压缩组合盆地；`2b62c65` 修复双用途厨具倒料二阶段（`ever_cooker_mod_*`、`n_mixed_on_stg2_cooker`） |
+| **B58** | v4.14 | 四通道状态在笛卡尔组合下互相复活（推进拓扑复活已消费的切菜/烹饪新颖度）；烧焦/过搅拌/倒料/乱丢只降低瞬时进度却被再次计分 | 单通道指纹无单调性，通道间共享同一 NGU 记忆；瞬时状态下降引发 `A↔B` 复活 | v4.14：`FactoredEpisodicNoveltyTracker` 四通道独立 `_seen`/kNN 环表 + 逐分量单调高水位 `hwm = max(prev, z)`；任何只降低瞬时进度的动作高水位不变，精确返回 `0.0` |
+| **B59** | v4.14 | 外在/内在优势尺度随 `EV_ext` 与 `EV_int` 差异被 $\sqrt{(1-\text{EV}_{\text{int}})/(1-\text{EV}_{\text{ext}})}$ 膨胀，零出餐批或 `EV → 1` 时不稳定 | 直接用 PopArt **回报**标准差 $\sigma^{\text{PopArt}}$ 归一化 GAE 优势，而非优势自身 RMS | v4.14：`RunningAdvantageRMS`（慢 EMA β=0.02）作为分母并设下限 `0.25·σ_PopArt`（`ev_floor_frac`），随 checkpoint 持久化；`test_v414_ev_debiased_advantage_rms_corrects_inflation_and_bounds_zero_delivery` 回归 |
+| **B60** | v4.13 | Tier 解锁后低层未破冰 holdout 关卡被前沿池与 SIL 白名单遗忘，长期 0 出餐 | PLR 前沿采样与 SIL 过滤仅看最新已解锁层，`unlock_frac=0.8` 允许少量低层未破冰关留在前一层 | v4.13（`378afc6`）：`RealCampaignPLR.frontier_scenes()` = 最新层 + 所有低层未破冰 holdout（`visits < 10` 或 `deliv_ema < unlock_min_deliv`）；SIL `frontier` 令牌复用该集合 |
 
 ---
 

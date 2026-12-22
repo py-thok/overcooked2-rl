@@ -81,7 +81,27 @@ namespace OC2StateBridge
         private static readonly System.Collections.Generic.HashSet<int> _v4StationDynNow = new System.Collections.Generic.HashSet<int>();
         private static float _v4MotionPrevTime = -1f;
         // Pure-physics automatic vertical elevator & sinking-floor registry (station-less ground-layer slabs)
+        private struct LiftCandMeta
+        {
+            public Collider Col;
+            public int Id;
+            public bool IsStationKitchenFloor;
+            public bool CompactLift;
+            public bool SinkingPad;
+        }
+        private struct CachedPlayerComps
+        {
+            public int Id;
+            public Rigidbody Rb;
+            public PlayerControls Pc;
+            public ServerPlayerAttachmentCarrier Sac;
+            public IPlayerCarrier Carrier;
+            public int SignX;
+            public int SignY;
+        }
+        private static readonly CachedPlayerComps[] _playerComps = new CachedPlayerComps[2];
         private static readonly System.Collections.Generic.List<Collider> _v4LiftCandCols = new System.Collections.Generic.List<Collider>(64);
+        private static readonly System.Collections.Generic.List<LiftCandMeta> _v4LiftCandMeta = new System.Collections.Generic.List<LiftCandMeta>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMinY = new System.Collections.Generic.Dictionary<int, float>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMaxY = new System.Collections.Generic.Dictionary<int, float>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftRestMaxY = new System.Collections.Generic.Dictionary<int, float>(64);
@@ -112,6 +132,8 @@ namespace OC2StateBridge
         private static readonly bool[] _chefCanThrow = new bool[2];
         private static float _nextV4StationScan = 0f;
         private static string _v4StationScene = "";
+        private static bool _sceneHasTravelators = false;
+        public static bool SceneHasTravelators { get { return _sceneHasTravelators; } }
 
 
         private struct CachedItemComps
@@ -175,6 +197,9 @@ namespace OC2StateBridge
             _nextSinkScan = 0f;
             _nextItemScan = 0f;
             _players = new GameObject[0];
+            _grid = null;
+            _sinks = null;
+            _sceneHasTravelators = false;
             _v4Stations.Clear();
             _v4StationInitPos.Clear();
             _v4StationPrevPos.Clear();
@@ -183,6 +208,9 @@ namespace OC2StateBridge
             _v4StationDynNow.Clear();
             _v4MotionPrevTime = -1f;
             _v4LiftCandCols.Clear();
+            _v4LiftCandMeta.Clear();
+            _playerComps[0] = new CachedPlayerComps();
+            _playerComps[1] = new CachedPlayerComps();
             _v4LiftMinY.Clear();
             _v4LiftMaxY.Clear();
             _v4LiftRestMaxY.Clear();
@@ -281,7 +309,7 @@ namespace OC2StateBridge
 
         public static GameObject[] GetPlayersCached(bool forceRescan)
         {
-            if (forceRescan || _players == null || _players.Length < 2 || Time.realtimeSinceStartup >= _nextPlayerScan)
+            if (forceRescan || _players == null || _players.Length < 2 || _players[0] == null || _players[1] == null)
             {
                 _nextPlayerScan = Time.realtimeSinceStartup + 1.0f;
                 try { _players = GameObject.FindGameObjectsWithTag("Player"); }
@@ -290,8 +318,41 @@ namespace OC2StateBridge
                 {
                     return string.CompareOrdinal(a.name, b.name);
                 });
+                _playerComps[0] = new CachedPlayerComps();
+                _playerComps[1] = new CachedPlayerComps();
             }
             return _players;
+        }
+
+        private static CachedPlayerComps GetCachedPlayerComps(int pi, GameObject go)
+        {
+            int id = go.GetInstanceID();
+            if (pi >= 0 && pi < 2 && _playerComps[pi].Id == id)
+                return _playerComps[pi];
+            CachedPlayerComps c = new CachedPlayerComps();
+            c.Id = id;
+            c.Rb = go.GetComponent<Rigidbody>();
+            c.Pc = go.GetComponent<PlayerControls>();
+            c.Sac = go.GetComponent<ServerPlayerAttachmentCarrier>();
+            if (c.Sac == null)
+            {
+                try { c.Carrier = (IPlayerCarrier)go.GetComponent(typeof(IPlayerCarrier)); } catch { }
+            }
+            c.SignX = 1;
+            c.SignY = 1;
+            if (c.Pc != null)
+            {
+                object mov = GetField(c.Pc, "m_movement");
+                if (mov != null)
+                {
+                    object ix = GetField(mov, "XAxisAllignment");
+                    object iy = GetField(mov, "YAxisAllignment");
+                    if (ix != null && (int)ix != 0) c.SignX = -1;
+                    if (iy != null && (int)iy != 0) c.SignY = -1;
+                }
+            }
+            if (pi >= 0 && pi < 2) _playerComps[pi] = c;
+            return c;
         }
 
 
@@ -452,11 +513,12 @@ namespace OC2StateBridge
             UpdateDynamicGridVelocities(nowT);
             _v4SinkingColIds.Clear();
             _dynColVelXZ.Clear();
-            for (int i = 0; i < _v4LiftCandCols.Count; i++)
+            for (int i = 0; i < _v4LiftCandMeta.Count; i++)
             {
-                Collider col = _v4LiftCandCols[i];
+                LiftCandMeta meta = _v4LiftCandMeta[i];
+                Collider col = meta.Col;
                 if (col == null || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
-                int id = col.GetInstanceID();
+                int id = meta.Id;
                 Bounds b = col.bounds;
                 float topY = b.max.y;
                 Vector2 curXZ = new Vector2(b.center.x, b.center.z);
@@ -542,20 +604,19 @@ namespace OC2StateBridge
                 bool driftedHoriz = _v4LiftInitXZ.TryGetValue(id, out initXZ) &&
                     ((b.center.x - initXZ.x) * (b.center.x - initXZ.x) + (b.center.z - initXZ.y) * (b.center.z - initXZ.y) > 1.0f);
                 if (driftedHoriz) continue;
-                GridManager liftGm = col.GetComponentInParent<GridManager>();
-                // Distinguish station-carrying moving rafts/balloons (which sit on a secondary non-root GridManager
-                // or directly carry ClientAttachStations) from station-less sinking stepping-stones/bridges under the
-                // root GridManager (e.g. s_space_6_2 disappearing rocks, which must trigger early escape on their first 0.05-0.14m drop!).
-                bool isStationKitchenFloor = (col.GetComponentInChildren<ClientAttachStation>() != null) ||
-                    (liftGm != null && !string.Equals(liftGm.gameObject.name, "GridManager", StringComparison.Ordinal) &&
-                     liftGm.GetComponentInChildren<ClientAttachStation>() != null);
-                bool compactLift = (b.size.x <= 9.5f && b.size.z <= 9.5f);
-                bool sinkingPad = (b.size.x <= 18.0f && b.size.z <= 18.0f);
-                bool isSinkingNow = (topY < restMaxY - 0.14f) || (topY < restMaxY - 0.012f && vy < -0.08f);
+                bool isStationKitchenFloor = meta.IsStationKitchenFloor;
+                bool compactLift = meta.CompactLift;
+                bool sinkingPad = meta.SinkingPad;
+                // Station-less pads (e.g. disappearing bridges) flag on the first small drop;
+                // station-carrying floating platforms bob slowly (~0.05-0.25m) so only flag them
+                // when genuinely plunging (>=0.35m below rest or fast downward drop vy < -0.35 m/s).
+                bool isSinkingNow = isStationKitchenFloor
+                    ? ((topY < restMaxY - 0.35f) || (topY < restMaxY - 0.08f && vy < -0.35f))
+                    : ((topY < restMaxY - 0.14f) || (topY < restMaxY - 0.012f && vy < -0.08f));
 
                 if (spanY < 0.55f)
                 {
-                    if (!isStationKitchenFloor && sinkingPad && !HasStationsAtBothElevations(minY, maxY) && isSinkingNow)
+                    if (sinkingPad && !HasStationsAtBothElevations(minY, maxY) && isSinkingNow)
                     {
                         _v4SinkingColIds.Add(id);
                     }
@@ -566,7 +627,7 @@ namespace OC2StateBridge
                     (spanY >= 1.20f && spanY <= 6.5f) && HasStationsAtBothElevations(minY, maxY);
                 if (!bothElev)
                 {
-                    if (!isStationKitchenFloor && sinkingPad && isSinkingNow)
+                    if (sinkingPad && isSinkingNow)
                     {
                         _v4SinkingColIds.Add(id);
                     }
@@ -730,7 +791,7 @@ namespace OC2StateBridge
                 _chefCanThrow[pi] = false;
                 if (_players != null && pi < _players.Length && _players[pi] != null)
                 {
-                    ServerPlayerAttachmentCarrier sac = _players[pi].GetComponent<ServerPlayerAttachmentCarrier>();
+                    ServerPlayerAttachmentCarrier sac = GetCachedPlayerComps(pi, _players[pi]).Sac;
                     _chefCarriers[pi] = sac;
                     if (sac != null)
                     {
@@ -767,8 +828,11 @@ namespace OC2StateBridge
         {
             bool newScene = (curScene != _v4StationScene);
             _v4StationScene = curScene;
-            _nextV4StationScan = Time.realtimeSinceStartup + 5.0f;
-            ScanHazardColliders();
+            _nextV4StationScan = Time.realtimeSinceStartup + 15.0f;
+            if (newScene || _cachedHazardMask == 0)
+            {
+                ScanHazardColliders();
+            }
             _v4Stations.Clear();
             if (newScene)
             {
@@ -782,6 +846,7 @@ namespace OC2StateBridge
             _v4PlatformColToId.Clear();
             _v4PlatformRootToId.Clear();
                 _v4LiftCandCols.Clear();
+                _v4LiftCandMeta.Clear();
                 _v4LiftMinY.Clear();
                 _v4LiftMaxY.Clear();
                 _v4LiftRestMaxY.Clear();
@@ -1152,6 +1217,12 @@ namespace OC2StateBridge
             {
                 try
                 {
+                    Travelator[] trvs = UnityEngine.Object.FindObjectsOfType<Travelator>();
+                    _sceneHasTravelators = (trvs != null && trvs.Length > 0);
+                }
+                catch { _sceneHasTravelators = true; }
+                try
+                {
                     int glm, gom;
                     GetPhysicsMasks(out glm, out gom);
                     Collider[] allCols = UnityEngine.Object.FindObjectsOfType<Collider>();
@@ -1167,6 +1238,17 @@ namespace OC2StateBridge
                         int cid = col.GetInstanceID();
                         if (_v4LiftMinY.ContainsKey(cid)) continue;
                         _v4LiftCandCols.Add(col);
+                        GridManager liftGm = col.GetComponentInParent<GridManager>();
+                        bool isStFloor = (col.GetComponentInChildren<ClientAttachStation>() != null) ||
+                            (liftGm != null && !string.Equals(liftGm.gameObject.name, "GridManager", StringComparison.Ordinal) &&
+                             liftGm.GetComponentInChildren<ClientAttachStation>() != null);
+                        LiftCandMeta lmeta = new LiftCandMeta();
+                        lmeta.Col = col;
+                        lmeta.Id = cid;
+                        lmeta.IsStationKitchenFloor = isStFloor;
+                        lmeta.CompactLift = (b.size.x <= 9.5f && b.size.z <= 9.5f);
+                        lmeta.SinkingPad = (b.size.x <= 24.0f && b.size.z <= 24.0f);
+                        _v4LiftCandMeta.Add(lmeta);
                         _v4LiftMinY[cid] = b.max.y;
                         _v4LiftMaxY[cid] = b.max.y;
                         _v4LiftRestMaxY[cid] = b.max.y;

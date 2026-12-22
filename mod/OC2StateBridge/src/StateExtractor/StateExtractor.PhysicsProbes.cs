@@ -14,6 +14,10 @@ namespace OC2StateBridge
     {
         private static readonly RaycastHit[] _rayHits = new RaycastHit[16];
         private static readonly Collider[] _overlapCols = new Collider[16];
+        private static readonly FieldInfo _fSmSurface =
+            typeof(SurfaceMovable).GetField("m_surface", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo _fSmPrevSurface =
+            typeof(SurfaceMovable).GetField("m_prevSurface", BindingFlags.Instance | BindingFlags.NonPublic);
         private static int _cachedLandscapeMask = ~0;
         private static int _cachedObstacleMask = ~0;
         private static int _cachedThrowObstacleMask = ~0;
@@ -648,6 +652,21 @@ namespace OC2StateBridge
         /// narrow coplanar collider seams (<=0.35m each side, < chef 0.80m capsule diameter) between docked
         /// platforms (e.g. s_balloon_1_5 at x~15.8) so they never become invisible walls!
         /// </summary>
+        private static bool HasReachTorsoObstacle(float x, float baseY, float z, Collider floorCol, int obstacleMask)
+        {
+            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(x, baseY + 0.65f, z), 0.24f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nObs; i++)
+            {
+                Collider col = _overlapCols[i];
+                if (col == null || col == floorCol || col.isTrigger) continue;
+                if (col.bounds.max.y <= baseY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                return true;
+            }
+            return false;
+        }
+
         private static bool HasSolidObstacleAt(Vector3 pt, float refY, int obstacleMask)
         {
             int nObs = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, refY + 0.58f, pt.z), 0.10f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
@@ -750,6 +769,8 @@ namespace OC2StateBridge
         /// `0.35-0.75m` ahead whose outgoing leg is chasm-free (while still requiring solid floor >=0.90m straight ahead
         /// so the chef enters the turning tile cleanly without ever overshooting its far outer rim).
         /// </summary>
+        private static readonly float[] _coastCheckDists = new float[] { 0.35f, 0.70f, 1.05f, 1.35f, 1.65f, 1.95f, 2.30f, 2.65f };
+
         public static bool IsTravelatorCoastSafeAhead(Vector3 pPos, Vector2 liveTv, int landscapeMask, int obstacleMask, float horizon = 1.55f, bool allowTurnPivot = false)
         {
             float tv2 = liveTv.sqrMagnitude;
@@ -762,7 +783,7 @@ namespace OC2StateBridge
             if (TryGetFloorY(pPos, pPos.y, landscapeMask, out fy0)) baseY = fy0;
 
             float wallDist = DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), tvDir, horizon + 0.10f, baseY, obstacleMask);
-            float[] checkDists = new float[] { 0.35f, 0.70f, 1.05f, 1.35f, 1.65f, 1.95f, 2.30f, 2.65f };
+            float[] checkDists = _coastCheckDists;
             for (int i = 0; i < checkDists.Length; i++)
             {
                 float d = checkDists[i];
@@ -827,22 +848,19 @@ namespace OC2StateBridge
             return false;
         }
 
-        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask, int requireObsGridId = 0)
+        public static bool IsPointOpenChasmWithFloor(Vector3 pt, float refY, int landscapeMask, int obstacleMask,
+            int requireObsGridId, out bool hasExactFloor, out float exactFy, out Collider exactCol)
         {
-            float fy;
-            bool hasExactFloor = HasExactFloorPoint(pt, refY, landscapeMask, out fy);
+            hasExactFloor = HasExactFloorPointWithCol(pt, refY, landscapeMask, out exactFy, out exactCol);
 
-            float baseY = hasExactFloor ? fy : refY;
+            float baseY = hasExactFloor ? exactFy : refY;
             if (HasHazardTriggerAt(new Vector3(pt.x, baseY + 0.30f, pt.z), 0.25f))
                 return true;
 
             if (hasExactFloor) return false;
 
-            // v4.6 Asymmetric bracketed narrow-seam check: handles both off-center probe points inside a seam
-            // AND gently swaying docked platforms (e.g. s_balloon_1_5 at x~15.6). Finds nearest exact solid floor
-            // on BOTH opposite sides (axis X or Z) within {0.18, 0.36, 0.54, 0.72}m; bridged ONLY if BOTH sides
-            // have coplanar floor (|fyA - fyB| <= 0.65f) with total span dN + dP <= 0.90f (< 1.20m minimum 1-tile
-            // chasm in Overcooked! 2). Real cliff edges lack floor on the chasm side (>= 1.20m), so 0% false positives.
+            // Asymmetric bracketed narrow-seam check (<=0.52m, matching chef 0.40m capsule radius):
+            // bridges docked platform seams while rejecting >=0.61m river/chasm gaps.
             if (IsBridgedNarrowSeam(pt, refY, landscapeMask))
                 return false;
 
@@ -863,56 +881,63 @@ namespace OC2StateBridge
             return true;
         }
 
+        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask, int requireObsGridId = 0)
+        {
+            bool dummyEx;
+            float dummyFy;
+            Collider dummyCol;
+            return IsPointOpenChasmWithFloor(pt, refY, landscapeMask, obstacleMask, requireObsGridId, out dummyEx, out dummyFy, out dummyCol);
+        }
+
         /// <summary>
-        /// Pure Galilean-kinematics moving-floor chasm check (zero cost when no animated GridManager or PilotMovement is active).
-        /// When stepping onto a DIFFERENT floor moving at `hitVel` (e.g. boarding a +/-3 m/s sliding raft or moving platform),
-        /// verifies the landing spot will still have floor `lookaheadSec` later (`pt + (selfFloorVel - hitVel) * lookaheadSec`)
-        /// so chefs never step onto a departing trailing edge. When standing on a PilotMovement platform, requires any
-        /// pit-masking barrier to belong to the platform itself (never off-platform outer-ring counters).
+        /// Pure Galilean-kinematics moving-floor chasm check (zero duplicate floor raycasts: reuses `HasExactFloorPointWithCol`
+        /// across both the base chasm check, Galilean moving-floor check, and caller's next-step floor/travelator update!).
         /// </summary>
-        public static bool IsPointOpenChasmMoving(Vector3 pt, float refY, int landscapeMask, int obstacleMask,
-            int selfGridId, Vector2 selfFloorVel, float lookaheadSec)
+        public static bool IsPointOpenChasmMovingWithFloor(Vector3 pt, float refY, int landscapeMask, int obstacleMask,
+            int selfGridId, Vector2 selfFloorVel, float lookaheadSec,
+            out bool hasExact, out float exactFy, out Collider exactCol)
         {
             int reqObsGid = (selfGridId != 0 && IsPilotPlatformId(selfGridId)) ? selfGridId : 0;
-            if (IsPointOpenChasm(pt, refY, landscapeMask, obstacleMask, reqObsGid)) return true;
+            if (IsPointOpenChasmWithFloor(pt, refY, landscapeMask, obstacleMask, reqObsGid, out hasExact, out exactFy, out exactCol))
+                return true;
             if ((_dynGridVel.Count == 0 && _dynColVelXZ.Count == 0) || lookaheadSec <= 0.01f) return false;
-            float fy;
-            Collider hitCol;
-            bool hasEx = HasExactFloorPointWithCol(pt, refY, landscapeMask, out fy, out hitCol);
-            if (hasEx && hitCol != null)
+            if (hasExact && exactCol != null)
             {
-                int hitGid = GetColliderGridId(hitCol);
-                Vector2 hitVel = GetColliderMotionVelXZ(hitCol, hitGid);
+                int hitGid = GetColliderGridId(exactCol);
+                Vector2 hitVel = GetColliderMotionVelXZ(exactCol, hitGid);
                 if (hitGid != selfGridId || (hitVel - selfFloorVel).sqrMagnitude > 0.04f)
                 {
-                    // Relative motion of target floor wrt chef's frame: if target floor (animated GridManager OR
-                    // moving staircase/bridge collider under root GridManager) is sliding away,
-                    // `pt` in target floor's coordinates shifts by `(selfFloorVel - hitVel) * lookaheadSec`!
                     Vector2 relShift = (selfFloorVel - hitVel) * lookaheadSec;
                     if (relShift.sqrMagnitude > 0.01f)
                     {
-                        Vector3 ptFuture = new Vector3(pt.x + relShift.x, fy, pt.z + relShift.y);
-                        if (IsPointOpenChasm(ptFuture, fy, landscapeMask, obstacleMask, reqObsGid))
+                        Vector3 ptFuture = new Vector3(pt.x + relShift.x, exactFy, pt.z + relShift.y);
+                        if (IsPointOpenChasm(ptFuture, exactFy, landscapeMask, obstacleMask, reqObsGid))
                             return true;
                     }
                 }
                 else if (reqObsGid != 0 && selfFloorVel.sqrMagnitude > 0.04f)
                 {
-                    // PilotMovement does NOT implement IMovingSurface: walking against a moving platform's trailing
-                    // edge leaves the chef behind over the pit. Verify `pt` stays on the moving platform `lookaheadSec` later!
-                    Vector3 ptPlatFuture = new Vector3(pt.x - selfFloorVel.x * lookaheadSec, fy, pt.z - selfFloorVel.y * lookaheadSec);
-                    if (IsPointOpenChasm(ptPlatFuture, fy, landscapeMask, obstacleMask, reqObsGid))
+                    Vector3 ptPlatFuture = new Vector3(pt.x - selfFloorVel.x * lookaheadSec, exactFy, pt.z - selfFloorVel.y * lookaheadSec);
+                    if (IsPointOpenChasm(ptPlatFuture, exactFy, landscapeMask, obstacleMask, reqObsGid))
                         return true;
                 }
             }
-            else if (!hasEx && selfFloorVel.sqrMagnitude > 0.25f)
+            else if (!hasExact && selfFloorVel.sqrMagnitude > 0.25f)
             {
-                // Bridged seam right off a moving platform: verify carried position stays safe too!
                 Vector3 ptCarried = new Vector3(pt.x + selfFloorVel.x * lookaheadSec, refY, pt.z + selfFloorVel.y * lookaheadSec);
                 if (IsPointOpenChasm(ptCarried, refY, landscapeMask, obstacleMask, reqObsGid))
                     return true;
             }
             return false;
+        }
+
+        public static bool IsPointOpenChasmMoving(Vector3 pt, float refY, int landscapeMask, int obstacleMask,
+            int selfGridId, Vector2 selfFloorVel, float lookaheadSec)
+        {
+            bool dummyEx;
+            float dummyFy;
+            Collider dummyCol;
+            return IsPointOpenChasmMovingWithFloor(pt, refY, landscapeMask, obstacleMask, selfGridId, selfFloorVel, lookaheadSec, out dummyEx, out dummyFy, out dummyCol);
         }
 
         public static bool HasSafeFloorBeneath(Vector3 pos, int landscapeMask, float maxDrop)
@@ -933,6 +958,65 @@ namespace OC2StateBridge
                 return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// Reads Unity's exact SurfaceMovable surface chain (m_surface, m_prevSurface, live velocity)
+        /// so forward rollouts reproduce Travelator.CalculateForPrevSurface continuity across 90-deg bends.
+        /// </summary>
+        internal static void GetChefSurfaceState(GameObject pgo, out IMovingSurface curSurf, out IMovingSurface prevSurf, out Vector2 liveVel)
+        {
+            curSurf = null;
+            prevSurf = null;
+            liveVel = Vector2.zero;
+            if (pgo == null || !_sceneHasTravelators) return;
+            SurfaceMovable sm = pgo.GetComponent<SurfaceMovable>();
+            if (sm == null) return;
+            Vector3 sv = sm.GetVelocity();
+            if (sv.x * sv.x + sv.z * sv.z > 0.04f)
+                liveVel = new Vector2(sv.x, sv.z);
+            try
+            {
+                if (_fSmSurface != null) curSurf = _fSmSurface.GetValue(sm) as IMovingSurface;
+                if (_fSmPrevSurface != null) prevSurf = _fSmPrevSurface.GetValue(sm) as IMovingSurface;
+            }
+            catch { }
+        }
+
+        /// <summary>Zero-raycast travelator velocity evaluation from an already-hit floor collider.</summary>
+        internal static Vector2 EvalTravelatorOnCol(Collider hitCol, Vector3 pt, float hitY, IMovingSurface curSurf, IMovingSurface prevSurf, out IMovingSurface hitSurf)
+        {
+            hitSurf = null;
+            if (hitCol == null || !_sceneHasTravelators) return Vector2.zero;
+            Travelator trv;
+            GetColliderRole(hitCol, out trv);
+            if (trv == null) return Vector2.zero;
+            hitSurf = trv;
+            IMovingSurface refPrev = object.ReferenceEquals(trv, curSurf) ? prevSurf : curSurf;
+            try
+            {
+                Vector3 v = trv.CalculateVelocityAtPoint(new Vector3(pt.x, hitY, pt.z), refPrev);
+                if (v.x * v.x + v.z * v.z > 0.01f)
+                    return new Vector2(v.x, v.z);
+            }
+            catch { }
+            return Vector2.zero;
+        }
+
+        /// <summary>
+        /// Samples exact travelator velocity at `pt` using the active SurfaceMovable chain (`curSurf`, `prevSurf`),
+        /// matching SurfaceMovable.Update() -> Travelator.CalculateVelocityAtPoint() 1:1 across 90-deg bends.
+        /// </summary>
+        internal static Vector2 ProbeTravelatorVelWithPrev(Vector3 pt, float refY, IMovingSurface curSurf, IMovingSurface prevSurf,
+            int landscapeMask, out IMovingSurface hitSurf, out float hitY)
+        {
+            hitSurf = null;
+            hitY = refY;
+            if (!_sceneHasTravelators && curSurf == null && prevSurf == null) return Vector2.zero;
+            Collider hitCol;
+            if (!HasExactFloorPointWithCol(pt, refY, landscapeMask, out hitY, out hitCol) || hitCol == null)
+                return Vector2.zero;
+            return EvalTravelatorOnCol(hitCol, pt, hitY, curSurf, prevSurf, out hitSurf);
         }
 
         public static bool HasSolidObstacleAtPublic(Vector3 pt, float refY, int obstacleMask)

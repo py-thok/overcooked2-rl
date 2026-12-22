@@ -1131,7 +1131,8 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 "pot_pct": round(pot_pct, 1),
                 "plate_pct": round(plate_pct, 1),
                 "chg_pct": round(chg_pct, 1),
-                "r_int": round(float(buf.r_int.mean()), 4),
+                "r_int": round(float(r_int_buf.mean()), 4),
+                "k_batch": int(K_batch),
                 "pg_loss": round(float(np.mean(pg_l)), 5),
                 "vf_loss": round(float(np.mean(vf_l)), 5),
                 "ev_ext": round(ev_ext, 3),
@@ -1400,14 +1401,60 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
     _refresh_sil_filter()
 
-    # Match SHM float16 storage in async mode: eliminates ~552ms CPU fp16->fp32 cast & halves PCIe H2D traffic!
-    buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim, obs_dtype=np.float16, d_ent=d_ent)
+    # Match SHM float16 storage + slot-major pinned CPU staging buffers:
+    #   - Eliminates strided `buf.entities[:, b] = v["entities"][sl]` scatter writes (6,144 strided copies -> 64 contiguous memcpys!)
+    #   - Eliminates `to_chunks` 434MB CPU transpose copy (slot-major `(B_TRAJ, T, ...)` IS already `(N_chunks, chunk_len, ...)`!)
+    #   - Eliminates double pageable H2D + 12 blocking `.cpu().numpy()` syncs in critic_values!
+    n_chunks_t = T // chunk_len
+    N_chunks = n_chunks_t * B_TRAJ
+    use_pin = (device.type == "cuda")
+    pin_ego = torch.empty((B_TRAJ, T, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=torch.float16, pin_memory=use_pin)
+    pin_ent = torch.empty((B_TRAJ, T, 2, MAX_ENT, d_ent), dtype=torch.float16, pin_memory=use_pin)
+    pin_em = torch.empty((B_TRAJ, T, 2, MAX_ENT), dtype=torch.bool, pin_memory=use_pin)
+    pin_g = torch.empty((B_TRAJ, T, 2, D_GLOB), dtype=torch.float16, pin_memory=use_pin)
+    pin_am = torch.empty((B_TRAJ, T, 2, MAX_ACTIONS), dtype=torch.bool, pin_memory=use_pin)
+    pin_h0 = torch.empty((B_TRAJ, n_chunks_t, 2, agent.hidden_dim), dtype=torch.float32, pin_memory=use_pin)
+    pin_rst = torch.empty((B_TRAJ, T), dtype=torch.float32, pin_memory=use_pin)
+    pin_act = torch.empty((B_TRAJ, T, 2), dtype=torch.int64, pin_memory=use_pin)
+    pin_old_lp = torch.empty((B_TRAJ, T, 2), dtype=torch.float32, pin_memory=use_pin)
+
+    pin_ego_np = pin_ego.numpy()
+    pin_ent_np = pin_ent.numpy()
+    pin_em_np = pin_em.numpy()
+    pin_g_np = pin_g.numpy()
+    pin_am_np = pin_am.numpy()
+    pin_h0_np = pin_h0.numpy()
+    pin_rst_np = pin_rst.numpy()
+    pin_act_np = pin_act.numpy()
+    pin_old_lp_np = pin_old_lp.numpy()
+
+    # Compact scalar/curiosity arrays in (T, B_TRAJ) layout for exact GAE & episodic novelty
+    cs_buf = np.zeros((T, B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
     term_cs_buf = np.zeros((T, B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
+    r_ext_buf = np.zeros((T, B_TRAJ), dtype=np.float32)
+    r_int_buf = np.zeros((T, B_TRAJ), dtype=np.float32)
+    v_ext_buf = np.zeros((T, B_TRAJ), dtype=np.float32)
+    v_int_buf = np.zeros((T, B_TRAJ), dtype=np.float32)
+    final_v_ext_buf = np.zeros((T, B_TRAJ), dtype=np.float32)
+    final_v_int_buf = np.zeros((T, B_TRAJ), dtype=np.float32)
+    terminated_buf = np.zeros((T, B_TRAJ), dtype=bool)
+    truncated_buf = np.zeros((T, B_TRAJ), dtype=bool)
+    dt_used_buf = np.ones((T, B_TRAJ), dtype=np.float32)
+
     last_ego_buf = np.zeros((B_TRAJ, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float16)
     last_ent_buf = np.zeros((B_TRAJ, 2, MAX_ENT, d_ent), dtype=np.float16)
     last_em_buf = np.zeros((B_TRAJ, 2, MAX_ENT), dtype=bool)
     last_g_buf = np.zeros((B_TRAJ, 2, D_GLOB), dtype=np.float16)
     last_cs_buf = np.zeros((B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
+    # Precompute parameter-free pairwise edges once per update on GPU (>=16GB VRAM) for 5x-10x edge reuse!
+    precompute_edges_enabled = bool(
+        agent.sk_equivariant
+        and (
+            device.type != "cuda"
+            or torch.cuda.get_device_properties(device).total_memory >= 16 * (1024 ** 3)
+        )
+    )
+    dynamic_token_min = int(p_cfg.get("dynamic_token_min", 72))
 
     total_steps = int(cfg.get("total_steps", 4_000_000))
     rem_steps = max(T * B_TRAJ, total_steps - global_steps)
@@ -1540,34 +1587,35 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
             wait_sec = time.time() - t_w0
 
-            # 2. Fast contiguous copy out of SharedMemory + IMMEDIATELY release slots back to actors!
+            # 2. Contiguous slot-major copy out of SharedMemory into pinned buffers + IMMEDIATELY release slots!
             roll_game_dt = 0.0
             op_counts = np.zeros(5, dtype=np.int64)
             changed_sum = 0.0
             changed_cnt = 0
-            buf.final_v_ext.fill(0.0)
-            buf.final_v_int.fill(0.0)
+            final_v_ext_buf.fill(0.0)
+            final_v_int_buf.fill(0.0)
             trunc_eval_meta: List[Tuple[int, int]] = []  # (t, b)
             trunc_ego_l, trunc_ent_l, trunc_em_l, trunc_g_l = [], [], [], []
 
             v = pool.views
             for b, item in enumerate(collected):
                 sl = int(item["slot_id"])
-                buf.ego_grid[:, b] = v["ego_grid"][sl]
-                buf.entities[:, b] = v["entities"][sl]
-                buf.entity_mask[:, b] = v["entity_mask"][sl]
-                buf.globals_vec[:, b] = v["globals_vec"][sl]
-                buf.action_mask[:, b] = v["action_mask"][sl]
-                buf.curiosity_state[:, b] = v["curiosity_state"][sl]
+                pin_ego_np[b] = v["ego_grid"][sl]
+                pin_ent_np[b] = v["entities"][sl]
+                pin_em_np[b] = v["entity_mask"][sl]
+                pin_g_np[b] = v["globals_vec"][sl]
+                pin_am_np[b] = v["action_mask"][sl]
+                pin_h0_np[b] = v["h_in"][sl, ::chunk_len]
+                pin_rst_np[b] = v["resets"][sl]
+                pin_act_np[b] = v["actions"][sl]
+                pin_old_lp_np[b] = v["logp"][sl]
+
+                cs_buf[:, b] = v["curiosity_state"][sl]
                 term_cs_buf[:, b] = v["term_curiosity"][sl]
-                buf.h_in[:, b] = v["h_in"][sl]
-                buf.resets[:, b] = v["resets"][sl]
-                buf.actions[:, b] = v["actions"][sl]
-                buf.logp[:, b] = v["logp"][sl]
-                buf.r_ext[:, b] = v["r_ext"][sl]
-                buf.terminated[:, b] = v["terminated"][sl]
-                buf.truncated[:, b] = v["truncated"][sl]
-                buf.dt_used[:, b] = v["dt_used"][sl]
+                r_ext_buf[:, b] = v["r_ext"][sl]
+                terminated_buf[:, b] = v["terminated"][sl]
+                truncated_buf[:, b] = v["truncated"][sl]
+                dt_used_buf[:, b] = v["dt_used"][sl]
 
                 last_ego_buf[b] = v["last_ego_grid"][sl]
                 last_ent_buf[b] = v["last_entities"][sl]
@@ -1577,8 +1625,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
                 roll_game_dt += float(v["dt_used"][sl].sum())
                 ops_sl = v["ops"][sl].reshape(-1)
-                for op_v in range(5):
-                    op_counts[op_v] += int(np.sum(ops_sl == op_v))
+                op_counts += np.bincount(np.clip(ops_sl, 0, 4), minlength=5)
                 changed_sum += float(v["changed"][sl].sum())
                 changed_cnt += T * 2
 
@@ -1592,38 +1639,73 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                         trunc_em_l.append(v["final_entity_mask"][sl, k].copy())
                         trunc_g_l.append(v["final_globals_vec"][sl, k].astype(np.float32, copy=True))
 
-                # Release slot immediately BEFORE GPU backward pass so all 32 Unity actors run non-stop!
+                # Release slot immediately BEFORE GPU backward pass so all Unity actors run non-stop!
                 pool.release_slot(sl)
+
+            # Determine conservative 8-aligned active token width K_batch in {dynamic_token_min..MAX_ENT}
+            # (100% lossless: every slot >= K_batch is invalid across the entire batch!)
+            any_slot_valid = pin_em_np.any(axis=(0, 1, 2))
+            valid_idxs = np.flatnonzero(any_slot_valid)
+            max_valid_k = int(valid_idxs[-1]) + 1 if valid_idxs.size > 0 else 2
+            K_batch = min(MAX_ENT, max(2, dynamic_token_min, ((max_valid_k + 7) // 8) * 8))
+
+            # Single async H2D transfer of all observation & rollout tensors (overlaps with CPU curiosity pass!)
+            g_ego_all = pin_ego.to(device, non_blocking=True)
+            g_ent_all = pin_ent.to(device, non_blocking=True)
+            g_em_all = pin_em.to(device, non_blocking=True)
+            g_gv_all = pin_g.to(device, non_blocking=True)
+            g_am_all = pin_am.to(device, non_blocking=True)
+            g_h0_all = pin_h0.to(device, non_blocking=True)
+            g_rst_all = pin_rst.to(device, non_blocking=True)
+            g_act_all = pin_act.to(device, non_blocking=True)
+            g_old_lp_all = pin_old_lp.to(device, non_blocking=True)
+
+            if K_batch < MAX_ENT:
+                g_ent_k = g_ent_all[:, :, :, :K_batch, :].contiguous()
+                g_em_k = g_em_all[:, :, :, :K_batch].contiguous()
+            else:
+                g_ent_k = g_ent_all
+                g_em_k = g_em_all
+
+            # Precompute parameter-free ThermometerPairwiseKernel ONCE per update on GPU (bf16/fp16 is bit-exact for n/4 in [0,2]!)
+            # Eliminates 90% of pairwise kernel calls across critic_values (1x), pi_prox (1x), and 4 PPO epochs (4x Actor + 4x Critic)!
+            g_edges_all: Optional[torch.Tensor] = None
+            if precompute_edges_enabled and agent.actor.pair_kernel is not None:
+                edge_dtype = amp_dtype if (use_amp and device.type == "cuda") else torch.float32
+                flat_ent_2 = g_ent_k.reshape(B_TRAJ * T * 2, K_batch, d_ent)
+                flat_em_2 = g_em_k.reshape(B_TRAJ * T * 2, K_batch)
+                n_e2 = B_TRAJ * T * 2
+                g_edges_flat = torch.empty((n_e2, K_batch, K_batch, 44), device=device, dtype=edge_dtype)
+                with torch.no_grad():
+                    for e0 in range(0, n_e2, 512):
+                        e1 = min(e0 + 512, n_e2)
+                        v_sub = flat_em_2[e0:e1].clone()
+                        v_sub[:, 0] = True
+                        g_edges_flat[e0:e1] = agent.actor.pair_kernel(flat_ent_2[e0:e1], v_sub).to(edge_dtype)
+                g_edges_all = g_edges_flat.view(B_TRAJ, T, 2, K_batch, K_batch, 44)
 
             # 3. Exact per-env ordered RND x NGU intrinsic rewards!
             #    In v4.14 factored mode, Channel 0 (physical transforms) and Channel 1 (monotonic topology)
             #    use completely disjoint episodic hash tables & RND predictors (zero Cartesian state resurrection!).
-            done_arr = np.logical_or(buf.terminated, buf.truncated)
+            done_arr = np.logical_or(terminated_buf, truncated_buf)
             rint_proc_mean = 0.0
             rint_topo_mean = 0.0
             rint_ch_means = [0.0, 0.0, 0.0, 0.0]
             if factored_cur:
-                # Pass 1: advance per-env monotonic high-water marks in exact chronological order
-                # (also resets on buf.resets[0, b] > 0.5 to close async stale-drop episode desync!)
+                # Pass 1: exact fast trajectory-level HWM advance (bit-identical to advance_one, skips ~95% unchanged steps!)
                 z_eff_buf = np.zeros_like(term_cs_buf)
                 chg_masks_f = [np.zeros((T, B_TRAJ), dtype=np.float32) for _ in cur_slices]
                 seeded_hwm_new: set[int] = set()
                 for b, item in enumerate(collected):
                     gid = int(item["env_id"])
-                    if (gid not in seeded_envs and gid not in seeded_hwm_new) or (buf.resets[0, b] > 0.5):
+                    if (gid not in seeded_envs and gid not in seeded_hwm_new) or (pin_rst_np[b, 0] > 0.5):
                         ep_nov.reset_hwm_env(gid)
-                        ep_nov.seed_hwm_one(gid, buf.curiosity_state[0, b])
+                        ep_nov.seed_hwm_one(gid, cs_buf[0, b])
                         seeded_hwm_new.add(gid)
-                    for t in range(T):
-                        z_e, chg_e = ep_nov.advance_one(gid, buf.curiosity_state[t, b], term_cs_buf[t, b])
-                        z_eff_buf[t, b] = z_e
-                        for g_i, c_flag in enumerate(chg_e):
-                            if c_flag:
-                                chg_masks_f[g_i][t, b] = 1.0
-                        if done_arr[t, b]:
-                            ep_nov.reset_hwm_env(gid)
-                            nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
-                            ep_nov.seed_hwm_one(gid, nxt_cs)
+                    ep_nov.advance_trajectory(
+                        gid, cs_buf[:, b], term_cs_buf[:, b], done_arr[:, b], last_cs_buf[b],
+                        z_eff_buf, chg_masks_f, b,
+                    )
                 # Pass 2: single batched GPU RND modulation strictly over monotonic envelope z_eff_buf
                 with torch.no_grad():
                     alphas_f = [
@@ -1632,32 +1714,41 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                             torch.as_tensor(z_eff_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
                         )
                     ]
-                # Pass 3: score episodic kNN against exact matching episode trackers
+                # Pass 3: score episodic kNN ONLY on changed/done steps (~88% fewer Python calls, 100% bit-exact!)
+                r_int_buf.fill(0.0)
+                any_chg_arr = np.zeros((T, B_TRAJ), dtype=bool)
+                for cm in chg_masks_f:
+                    any_chg_arr |= (cm > 0.5)
+                event_arr = any_chg_arr | done_arr
                 r_ch_sum = np.zeros(len(cur_slices), dtype=np.float64)
+                n_cur_ch = len(cur_slices)
                 for b, item in enumerate(collected):
                     gid = int(item["env_id"])
-                    if (gid not in seeded_envs) or (buf.resets[0, b] > 0.5):
+                    if (gid not in seeded_envs) or (pin_rst_np[b, 0] > 0.5):
                         ep_nov.reset_tracker_env(gid)
-                        ep_nov.seed_tracker_one(gid, buf.curiosity_state[0, b])
+                        ep_nov.seed_tracker_one(gid, cs_buf[0, b])
                         seeded_envs.add(gid)
-                    for t in range(T):
-                        chg_t = [bool(chg_masks_f[g_i][t, b] > 0.5) for g_i in range(len(cur_slices))]
-                        r_val, r_ch = ep_nov.score_advanced_one(
-                            gid, z_eff_buf[t, b], chg_t, [float(al[t, b]) for al in alphas_f],
-                        )
-                        buf.r_int[t, b] = r_val
-                        for ci_g, rv_g in enumerate(r_ch):
-                            r_ch_sum[ci_g] += rv_g
+                    ev_ts = np.flatnonzero(event_arr[:, b])
+                    for t_idx in ev_ts:
+                        t = int(t_idx)
+                        if any_chg_arr[t, b]:
+                            chg_t = [bool(chg_masks_f[g_i][t, b] > 0.5) for g_i in range(n_cur_ch)]
+                            r_val, r_ch = ep_nov.score_advanced_one(
+                                gid, z_eff_buf[t, b], chg_t, [float(al[t, b]) for al in alphas_f],
+                            )
+                            r_int_buf[t, b] = r_val
+                            for ci_g, rv_g in enumerate(r_ch):
+                                r_ch_sum[ci_g] += rv_g
                         if done_arr[t, b]:
                             ep_nov.reset_tracker_env(gid)
-                            nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
+                            nxt_cs = cs_buf[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
                             ep_nov.seed_tracker_one(gid, nxt_cs)
                 denom_tb = max(T * B_TRAJ, 1)
-                rint_ch_means = [float(r_ch_sum[i] / denom_tb) for i in range(len(cur_slices))]
+                rint_ch_means = [float(r_ch_sum[i] / denom_tb) for i in range(n_cur_ch)]
                 rint_proc_mean = float(sum(rint_ch_means[:-1]))
-                rint_topo_mean = float(rint_ch_means[-1]) if len(rint_ch_means) > 1 else 0.0
+                rint_topo_mean = float(rint_ch_means[-1]) if n_cur_ch > 1 else 0.0
             else:
-                delta_cs = np.linalg.norm(term_cs_buf - buf.curiosity_state, axis=-1)
+                delta_cs = np.linalg.norm(term_cs_buf - cs_buf, axis=-1)
                 changed_mask = (delta_cs > 1e-3).astype(np.float32)
                 with torch.no_grad():
                     r_rnd_flat = rnd.compute_modulator(
@@ -1668,41 +1759,42 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 for b, item in enumerate(collected):
                     gid = int(item["env_id"])
                     if gid not in seeded_envs:
-                        ep_nov.score_and_add_one(gid, buf.curiosity_state[0, b])
+                        ep_nov.score_and_add_one(gid, cs_buf[0, b])
                         seeded_envs.add(gid)
                     for t in range(T):
                         if changed_mask[t, b] > 0.5:
                             r_ep[t, b] = ep_nov.score_and_add_one(gid, term_cs_buf[t, b])
                         if done_arr[t, b]:
                             ep_nov.reset_env(gid)
-                            nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
+                            nxt_cs = cs_buf[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
                             ep_nov.score_and_add_one(gid, nxt_cs)
-                buf.r_int = np.clip(r_ep * r_rnd * changed_mask, 0.0, 5.0)
+                r_int_buf = np.clip(r_ep * r_rnd * changed_mask, 0.0, 5.0)
 
-            # 3b. Re-evaluate V(s) with the CURRENT learner critic (async rollouts carry values from a critic up to
-            #     max_policy_lag versions old; last/final bootstrap values below already use the learner critic,
-            #     so GAE targets are now computed from one consistent value function).
+            # 3b. Re-evaluate V(s) with the CURRENT learner critic directly on GPU-resident tensors + precomputed edges
+            #     (single D2H copy at the end; zero pageable H2D copies, zero redundant pairwise kernels!).
             agent.eval()
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
-                flat_n = T * B_TRAJ
-                ego_f = buf.ego_grid.reshape(flat_n, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                ent_f = buf.entities.reshape(flat_n, 2, MAX_ENT, d_ent)
-                em_f = buf.entity_mask.reshape(flat_n, 2, MAX_ENT)
-                g_f = buf.globals_vec.reshape(flat_n, 2, D_GLOB)
-                v_ext_new = np.empty((flat_n,), dtype=np.float32)
-                v_int_new = np.empty((flat_n,), dtype=np.float32)
-                for s0 in range(0, flat_n, 512):
-                    s1 = min(s0 + 512, flat_n)
+                flat_n = B_TRAJ * T
+                ego_f = g_ego_all.reshape(flat_n, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                ent_f = g_ent_k.reshape(flat_n, 2, K_batch, d_ent)
+                em_f = g_em_k.reshape(flat_n, 2, K_batch)
+                g_f = g_gv_all.reshape(flat_n, 2, D_GLOB)
+                ed0_f = g_edges_all[:, :, 0].reshape(flat_n, K_batch, K_batch, 44) if g_edges_all is not None else None
+                ve_gpu = torch.empty((flat_n,), device=device, dtype=torch.float32)
+                vi_gpu = torch.empty((flat_n,), device=device, dtype=torch.float32)
+                for s0 in range(0, flat_n, 1024):
+                    s1 = min(s0 + 1024, flat_n)
                     ve_c, vi_c = agent.critic_values(
-                        torch.as_tensor(ego_f[s0:s1], device=device).float(),
-                        torch.as_tensor(ent_f[s0:s1], device=device).float(),
-                        torch.as_tensor(em_f[s0:s1], device=device),
-                        torch.as_tensor(g_f[s0:s1], device=device).float(),
+                        ego_f[s0:s1].float(),
+                        ent_f[s0:s1].float(),
+                        em_f[s0:s1],
+                        g_f[s0:s1].float(),
+                        precomputed_edges0=(ed0_f[s0:s1] if ed0_f is not None else None),
                     )
-                    v_ext_new[s0:s1] = ve_c.float().cpu().numpy()
-                    v_int_new[s0:s1] = vi_c.float().cpu().numpy()
-            buf.v_ext = v_ext_new.reshape(T, B_TRAJ)
-            buf.v_int = v_int_new.reshape(T, B_TRAJ)
+                    ve_gpu[s0:s1] = ve_c.float()
+                    vi_gpu[s0:s1] = vi_c.float()
+                v_ext_buf = ve_gpu.view(B_TRAJ, T).T.cpu().numpy()
+                v_int_buf = vi_gpu.view(B_TRAJ, T).T.cpu().numpy()
 
             # 4. Exact Critic bootstrap values (last_obs + truncated final_obs)
             agent.eval()
@@ -1725,22 +1817,22 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     f_ve_np = f_ve.float().cpu().numpy()
                     f_vi_np = f_vi.float().cpu().numpy()
                     for k_i, (tk, b_i) in enumerate(trunc_eval_meta):
-                        buf.final_v_ext[tk, b_i] = float(f_ve_np[k_i])
-                        buf.final_v_int[tk, b_i] = float(f_vi_np[k_i])
+                        final_v_ext_buf[tk, b_i] = float(f_ve_np[k_i])
+                        final_v_int_buf[tk, b_i] = float(f_vi_np[k_i])
 
             dt_ref = float(p_cfg.get("dt_ref", 0.65))
             adv_ext, ret_ext = compute_gae_vec_exact(
-                buf.r_ext, buf.v_ext, last_ve_np, buf.terminated, buf.truncated, buf.final_v_ext,
+                r_ext_buf, v_ext_buf, last_ve_np, terminated_buf, truncated_buf, final_v_ext_buf,
                 gamma=float(p_cfg.get("gamma", 0.995)),
                 lam=float(p_cfg.get("gae_lambda_ext", p_cfg.get("gae_lambda", 0.95))),
-                dt_used=buf.dt_used, dt_ref=dt_ref,
+                dt_used=dt_used_buf, dt_ref=dt_ref,
             )
-            int_term = buf.terminated if episodic_int else np.zeros_like(buf.terminated)
-            int_trunc = buf.truncated if episodic_int else np.zeros_like(buf.truncated)
+            int_term = terminated_buf if episodic_int else np.zeros_like(terminated_buf)
+            int_trunc = truncated_buf if episodic_int else np.zeros_like(truncated_buf)
             adv_int, ret_int = compute_gae_vec_exact(
-                buf.r_int, buf.v_int, last_vi_np, int_term, int_trunc, buf.final_v_int,
+                r_int_buf, v_int_buf, last_vi_np, int_term, int_trunc, final_v_int_buf,
                 gamma=float(p_cfg.get("gamma_int", 0.99)), lam=float(p_cfg.get("gae_lambda", 0.95)),
-                dt_used=buf.dt_used, dt_ref=dt_ref,
+                dt_used=dt_used_buf, dt_ref=dt_ref,
             )
 
             def _ev(y_pred: np.ndarray, y_true: np.ndarray) -> float:
@@ -1749,8 +1841,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     return 0.0
                 return float(np.clip(1.0 - float(np.var(y_true - y_pred)) / var_y, -1.0, 1.0))
 
-            ev_ext = _ev(buf.v_ext, ret_ext)
-            ev_int = _ev(buf.v_int, ret_int)
+            ev_ext = _ev(v_ext_buf, ret_ext)
+            ev_int = _ev(v_int_buf, ret_int)
 
             ret_ext_t = torch.as_tensor(ret_ext, device=device)
             ret_int_t = torch.as_tensor(ret_int, device=device)
@@ -1807,14 +1899,14 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             rms_ai_scaled = float(np.sqrt(np.mean(np.square((betas_b[None, :] * adv_int).astype(np.float64) / max(eff_int_scale, 1e-3)))))
             beta_eff_ratio = rms_ai_scaled / max(rms_ae_scaled, 1e-6)
             adv_abs_gt2 = float(np.mean(np.abs(adv_comb) > 2.0))
-            rint_nz = float(np.mean(buf.r_int > 1e-5))
-            int_dead_trajs = int(np.sum(buf.r_int.sum(axis=0) < 1e-5))
-            pos_ext_trajs = int(np.sum(np.any(buf.r_ext > 1e-4, axis=0)))
+            rint_nz = float(np.mean(r_int_buf > 1e-5))
+            int_dead_trajs = int(np.sum(r_int_buf.sum(axis=0) < 1e-5))
+            pos_ext_trajs = int(np.sum(np.any(r_ext_buf > 1e-4, axis=0)))
             for b, item in enumerate(collected):
                 sc_b = traj_scenes[b]
                 if not sc_b:
                     continue
-                cs_b = buf.curiosity_state[:, b]
+                cs_b = cs_buf[:, b]
                 _acc_scene(sc_b, "trajs", 1.0)
                 _acc_scene(sc_b, "steps", float(T))
                 if obs_version == "v414":
@@ -1836,71 +1928,74 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 _acc_scene(sc_b, "falls", float(item.get("falls", 0)))
                 _acc_scene(sc_b, "incap", float(item.get("incap", 0)))
                 _acc_scene(sc_b, "cdmask", float(item.get("cdmask", 0)))
-                _acc_scene(sc_b, "dt_sum", float(buf.dt_used[:, b].sum()))
+                _acc_scene(sc_b, "dt_sum", float(dt_used_buf[:, b].sum()))
                 _acc_scene(sc_b, "beta_sum", float(betas_b[b]))
 
-            # 5. Chunked Recurrent BPTT PPO update on Learner GPU
+            # 5. Chunked Recurrent BPTT PPO update on Learner GPU (zero-copy slot-major chunk views!)
             agent.train()
-            n_chunks_t = T // chunk_len
-            N_chunks = n_chunks_t * B_TRAJ
 
-            def to_chunks(arr):
-                rest = arr.shape[2:]
-                return arr.reshape(n_chunks_t, chunk_len, B_TRAJ, *rest).transpose(0, 2, 1, *range(3, len(rest) + 3)).reshape(N_chunks, chunk_len, *rest)
+            def to_chunks_bt(arr: np.ndarray) -> np.ndarray:
+                # Convert (T, B_TRAJ) -> (B_TRAJ, n_chunks_t, chunk_len) -> (N_chunks, chunk_len) matching slot-major GPU views!
+                return arr.T.reshape(N_chunks, chunk_len)
 
-            c_ego = torch.as_tensor(to_chunks(buf.ego_grid), device=device).float()
-            c_ent = torch.as_tensor(to_chunks(buf.entities), device=device).float()
-            c_em = torch.as_tensor(to_chunks(buf.entity_mask), device=device)
-            c_g = torch.as_tensor(to_chunks(buf.globals_vec), device=device).float()
-            c_am = torch.as_tensor(to_chunks(buf.action_mask), device=device)
-            c_h0 = torch.as_tensor(buf.h_in[::chunk_len].reshape(N_chunks, 2, agent.hidden_dim), device=device)
-            c_rst = torch.as_tensor(to_chunks(buf.resets), device=device)
-            c_act = torch.as_tensor(to_chunks(buf.actions), device=device)
-            c_old_lp = torch.as_tensor(to_chunks(buf.logp), device=device)
-            c_adv = torch.as_tensor(to_chunks(adv_comb), device=device)
-            c_ret_e = torch.as_tensor(to_chunks(ret_ext), device=device)
-            c_ret_i = torch.as_tensor(to_chunks(ret_int), device=device)
-            c_ec = torch.as_tensor(np.tile(ent_coefs_b, n_chunks_t), device=device, dtype=torch.float32)
+            c_ego = g_ego_all.view(N_chunks, chunk_len, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+            c_ent = g_ent_k.view(N_chunks, chunk_len, 2, K_batch, d_ent)
+            c_em = g_em_k.view(N_chunks, chunk_len, 2, K_batch)
+            c_g = g_gv_all.view(N_chunks, chunk_len, 2, D_GLOB)
+            c_am = g_am_all.view(N_chunks, chunk_len, 2, MAX_ACTIONS)
+            c_h0 = g_h0_all.view(N_chunks, 2, agent.hidden_dim)
+            c_rst = g_rst_all.view(N_chunks, chunk_len)
+            c_act = g_act_all.view(N_chunks, chunk_len, 2)
+            c_old_lp = g_old_lp_all.view(N_chunks, chunk_len, 2)
+            c_edges = g_edges_all.view(N_chunks, chunk_len, 2, K_batch, K_batch, 44) if g_edges_all is not None else None
+            c_adv = torch.as_tensor(to_chunks_bt(adv_comb), device=device)
+            c_ret_e = torch.as_tensor(to_chunks_bt(ret_ext), device=device)
+            c_ret_i = torch.as_tensor(to_chunks_bt(ret_int), device=device)
+            c_ec = torch.as_tensor(np.repeat(ent_coefs_b, n_chunks_t), device=device, dtype=torch.float32)
 
             batch_chunks = min(int(p_cfg.get("batch_chunks", 64)), N_chunks)
             ppo_epochs = int(p_cfg.get("ppo_epochs", 4))
             clip_eps = float(p_cfg.get("clip_eps", 0.2))
             target_kl = float(p_cfg.get("target_kl", 0.025))
 
-            # Decoupled PPO (Hilton et al. 2022; Hands-on Modern RL async-training: bounded staleness + truncated
-            # importance correction): the trust region is centred on the CURRENT learner policy pi_prox (computed
-            # once, no-grad) instead of the stale behaviour policy, and each sample is re-weighted by
-            # min(1, pi_prox / pi_behav). Otherwise any lag >= 1 inflates the very first minibatch KL and clips
-            # the gradient of off-policy samples to zero.
+            # Decoupled PPO: compute pi_prox once using precomputed edges & trimmed K_batch (single GPU->CPU sync!)
             c_prox_lp = torch.empty_like(c_old_lp)
-            kl_lag_num = 0.0
-            kl_lag_den = 0.0
+            kl_lag_num_t = torch.zeros((), device=device, dtype=torch.float64)
+            kl_lag_den_t = torch.zeros((), device=device, dtype=torch.float64)
             dec_cnt = 0.0
             agent.eval()
             with torch.no_grad():
                 for p0 in range(0, N_chunks, batch_chunks):
-                    idx = torch.arange(p0, min(p0 + batch_chunks, N_chunks), device=device)
-                    Bp = int(idx.shape[0])
+                    p1 = min(p0 + batch_chunks, N_chunks)
+                    Bp = p1 - p0
+                    p_edges = (
+                        c_edges[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len, K_batch, K_batch, 44)
+                        if c_edges is not None
+                        else None
+                    )
                     with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
                         lg_p, _, _ = agent.actor.forward_seq(
-                            c_ego[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
-                            c_ent[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ENT, d_ent),
-                            c_em[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ENT),
-                            c_g[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, D_GLOB),
-                            c_h0[idx].reshape(1, Bp * 2, agent.hidden_dim),
-                            resets=c_rst[idx].unsqueeze(1).expand(Bp, 2, chunk_len).reshape(Bp * 2, chunk_len),
+                            c_ego[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ).float(),
+                            c_ent[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len, K_batch, d_ent).float(),
+                            c_em[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len, K_batch),
+                            c_g[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len, D_GLOB).float(),
+                            c_h0[p0:p1].reshape(1, Bp * 2, agent.hidden_dim),
+                            resets=c_rst[p0:p1].unsqueeze(1).expand(Bp, 2, chunk_len).reshape(Bp * 2, chunk_len),
+                            precomputed_edges=p_edges,
                         )
-                    am_p = c_am[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ACTIONS).clone()
+                    am_p = c_am[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ACTIONS).clone()
                     am_p[..., MAX_ENT * 3] |= ~am_p.any(dim=-1)
                     dist_p = torch.distributions.Categorical(logits=lg_p.float().masked_fill(~am_p, -1e9))
-                    lp_p = dist_p.log_prob(c_act[idx].transpose(1, 2).reshape(Bp * 2, chunk_len))
-                    c_prox_lp[idx] = lp_p.reshape(Bp, 2, chunk_len).transpose(1, 2)
+                    lp_p = dist_p.log_prob(c_act[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len))
+                    c_prox_lp[p0:p1] = lp_p.reshape(Bp, 2, chunk_len).transpose(1, 2)
                     dm_p = (am_p.sum(dim=-1) > 1).float()
-                    old_p = c_old_lp[idx].transpose(1, 2).reshape(Bp * 2, chunk_len).float()
+                    old_p = c_old_lp[p0:p1].transpose(1, 2).reshape(Bp * 2, chunk_len).float()
                     lr_p = (lp_p - old_p).clamp(-20.0, 20.0)
-                    kl_lag_num += float((((torch.exp(lr_p) - 1.0) - lr_p) * dm_p).sum().item())
-                    kl_lag_den += float(dm_p.sum().item())
+                    kl_lag_num_t += (((torch.exp(lr_p) - 1.0) - lr_p) * dm_p).sum(dtype=torch.float64)
+                    kl_lag_den_t += dm_p.sum(dtype=torch.float64)
                     dec_cnt += float(dm_p.numel())
+            kl_lag_num = float(kl_lag_num_t.item())
+            kl_lag_den = float(kl_lag_den_t.item())
             kl_lag = kl_lag_num / max(kl_lag_den, 1.0)
             dec_frac = kl_lag_den / max(dec_cnt, 1.0)
             agent.train()
@@ -1916,27 +2011,41 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     B = mb.shape[0]
                     BL = B * chunk_len
 
-                    mb_ego = c_ego[mb].transpose(1, 2).reshape(B * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT, d_ent)
-                    mb_em = c_em[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT)
-                    mb_g = c_g[mb].transpose(1, 2).reshape(B * 2, chunk_len, D_GLOB)
+                    mb_ego = c_ego[mb].transpose(1, 2).reshape(B * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ).float()
+                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, K_batch, d_ent).float()
+                    mb_em = c_em[mb].transpose(1, 2).reshape(B * 2, chunk_len, K_batch)
+                    mb_g = c_g[mb].transpose(1, 2).reshape(B * 2, chunk_len, D_GLOB).float()
                     mb_am = c_am[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ACTIONS)
                     mb_h0 = c_h0[mb].reshape(1, B * 2, agent.hidden_dim)
                     mb_rst = c_rst[mb].unsqueeze(1).expand(B, 2, chunk_len).reshape(B * 2, chunk_len)
                     mb_act = c_act[mb].transpose(1, 2).reshape(B * 2, chunk_len)
                     mb_old_lp = c_old_lp[mb].transpose(1, 2).reshape(B * 2, chunk_len)
                     mb_adv = c_adv[mb].unsqueeze(1).expand(B, 2, chunk_len).reshape(B * 2, chunk_len)
+                    mb_edges = (
+                        c_edges[mb].transpose(1, 2).reshape(B * 2, chunk_len, K_batch, K_batch, 44)
+                        if c_edges is not None
+                        else None
+                    )
 
-                    cr_ego0 = c_ego[mb, :, 0].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                    cr_ego1 = c_ego[mb, :, 1].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
-                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, MAX_ENT, d_ent)
-                    cr_em0 = c_em[mb, :, 0].reshape(BL, MAX_ENT)
-                    cr_g0 = c_g[mb, :, 0].reshape(BL, D_GLOB)
-                    cr_g1 = c_g[mb, :, 1].reshape(BL, D_GLOB)
+                    cr_ego0 = c_ego[mb, :, 0].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ).float()
+                    cr_ego1 = c_ego[mb, :, 1].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ).float()
+                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, K_batch, d_ent).float()
+                    cr_em0 = c_em[mb, :, 0].reshape(BL, K_batch)
+                    cr_g0 = c_g[mb, :, 0].reshape(BL, D_GLOB).float()
+                    cr_g1 = c_g[mb, :, 1].reshape(BL, D_GLOB).float()
+                    cr_edges0 = (
+                        c_edges[mb, :, 0].reshape(BL, K_batch, K_batch, 44)
+                        if c_edges is not None
+                        else None
+                    )
 
                     with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
-                        logits, _, _ = agent.actor.forward_seq(mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst)
-                        ve_pred, vi_pred = agent.critic(cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1)
+                        logits, _, _ = agent.actor.forward_seq(
+                            mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst, precomputed_edges=mb_edges
+                        )
+                        ve_pred, vi_pred = agent.critic(
+                            cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1, precomputed_edges=cr_edges0
+                        )
 
                     # Exact FP32 masking, Categorical, log_prob, entropy, KL, and PPO/VF losses (zero bf16 quantization or fp16 overflow!)
                     safe_am = mb_am.clone()
@@ -1975,14 +2084,21 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     scaler.step(opt)
                     scaler.update()
 
-                    pg_l.append(float(pg_loss.item()))
-                    vf_l.append(float(vf_loss.item()))
-                    ent_m.append(float(ent_val.item()))
-                    kl_m.append(float(approx_kl.item()))
-                    clip_m.append(float(clip_frac.item()))
-                    gn_m.append(float(gnorm))
-                    w_m.append(float(((behav_w * dec_mask).sum() / dec_denom).item()))
-                    if target_kl > 0 and float(approx_kl.item()) > 1.5 * target_kl:
+                    # Single batched GPU->CPU scalar readback per minibatch (instead of 8 blocking .item() stalls!)
+                    w_mean_t = (behav_w * dec_mask).sum() / dec_denom
+                    gn_t = gnorm if isinstance(gnorm, torch.Tensor) else torch.tensor(float(gnorm), device=device)
+                    s_vals = torch.stack([
+                        pg_loss.detach(), vf_loss.detach(), ent_val.detach(),
+                        approx_kl.detach(), clip_frac.detach(), gn_t.detach().float(), w_mean_t.detach(),
+                    ]).cpu().tolist()
+                    pg_l.append(s_vals[0])
+                    vf_l.append(s_vals[1])
+                    ent_m.append(s_vals[2])
+                    kl_m.append(s_vals[3])
+                    clip_m.append(s_vals[4])
+                    gn_m.append(s_vals[5])
+                    w_m.append(s_vals[6])
+                    if target_kl > 0 and s_vals[3] > 1.5 * target_kl:
                         early_stop = True
                         break
                 if early_stop:
@@ -2010,22 +2126,22 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             if archive_pool is not None and upd % int(cfg.get("archive_every_updates", 10)) == 0:
                 shard_path = os.path.join(archive_dir, f"v4_s{global_steps:010d}_u{upd:06d}.npz")
                 payload = {
-                    "ego_grid": buf.ego_grid.astype(np.float16).copy(),
-                    "entities": buf.entities.astype(np.float16).copy(),
-                    "entity_mask": buf.entity_mask.copy(),
-                    "globals_vec": buf.globals_vec.astype(np.float16).copy(),
-                    "action_mask": buf.action_mask.copy(),
-                    "curiosity_state": buf.curiosity_state.astype(np.float16).copy(),
-                    "actions": buf.actions.astype(np.uint16).copy(),
-                    "r_ext": buf.r_ext.copy(),
-                    "r_int": buf.r_int.astype(np.float16).copy(),
-                    "terminated": buf.terminated.copy(),
-                    "truncated": buf.truncated.copy(),
+                    "ego_grid": pin_ego_np.swapaxes(0, 1).copy(),
+                    "entities": pin_ent_np.swapaxes(0, 1).copy(),
+                    "entity_mask": pin_em_np.swapaxes(0, 1).copy(),
+                    "globals_vec": pin_g_np.swapaxes(0, 1).copy(),
+                    "action_mask": pin_am_np.swapaxes(0, 1).copy(),
+                    "curiosity_state": cs_buf.astype(np.float16).copy(),
+                    "actions": pin_act_np.swapaxes(0, 1).astype(np.uint16).copy(),
+                    "r_ext": r_ext_buf.copy(),
+                    "r_int": r_int_buf.astype(np.float16).copy(),
+                    "terminated": terminated_buf.copy(),
+                    "truncated": truncated_buf.copy(),
                 }
                 archive_pool.submit(_save_archive_atomic, shard_path, payload)
 
-            cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
-            held_pct = 100.0 * float(np.mean(np.any(buf.globals_vec[..., 29] > 0.5, axis=-1)))
+            cs_flat = cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM)
+            held_pct = 100.0 * float(np.mean(np.any(pin_g_np[..., 29] > 0.5, axis=-1)))
             if obs_version == "v414":
                 chop_pct = 100.0 * float(np.mean(cs_flat[:, 1] > 0.01))
                 pot_pct = 100.0 * float(np.mean(cs_flat[:, 4] > 0.01))
@@ -2090,7 +2206,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "pot_pct": round(pot_pct, 1),
                 "plate_pct": round(plate_pct, 1),
                 "chg_pct": round(chg_pct, 1),
-                "r_int": round(float(buf.r_int.mean()), 4),
+                "r_int": round(float(r_int_buf.mean()), 4),
+                "k_batch": int(K_batch),
                 "pg_loss": round(float(np.mean(pg_l)), 5),
                 "vf_loss": round(float(np.mean(vf_l)), 5),
                 "ev_ext": round(ev_ext, 3),

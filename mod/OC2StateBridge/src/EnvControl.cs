@@ -18,6 +18,10 @@ namespace OC2StateBridge
         private static MethodInfo _serverUsersChanged;
         private static FieldInfo _fTutorialDismissed;
         private static FieldInfo _fTutorialController;
+        private static FieldInfo _fTimeManagerInst;
+        private static FieldInfo _fDebugTimeScale;
+        private static object _lastSyncedTm;
+        private static float _lastSyncedDebugScale = -999f;
 
         private static bool _autoSkipIntro = false;
         private static string _introTargetScene = null;
@@ -29,19 +33,78 @@ namespace OC2StateBridge
 
         private static void EnsureReflection()
         {
-            if (_serverLoadLevel != null) return;
-            Type t = typeof(GameUtils).Assembly.GetType("ServerMessenger");
-            if (t != null)
-            {
-                BindingFlags sbf = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-                _serverLoadLevel = t.GetMethod("LoadLevel", sbf, null,
-                    new Type[] { typeof(string), typeof(GameState), typeof(bool), typeof(GameState) }, null);
-                _serverSetupCoop = t.GetMethod("SetupCoopSession", sbf);
-                _serverUsersChanged = t.GetMethod("UsersChanged", sbf, null, Type.EmptyTypes, null);
-            }
+            if (_serverLoadLevel != null && _fTimeManagerInst != null) return;
+            BindingFlags sbf = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
             BindingFlags ibf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-            _fTutorialDismissed = typeof(ClientTutorialPopupController).GetField("m_dismissed", ibf);
-            _fTutorialController = typeof(ClientTutorialPopupController).GetField("m_controller", ibf);
+            if (_serverLoadLevel == null)
+            {
+                Type t = typeof(GameUtils).Assembly.GetType("ServerMessenger");
+                if (t != null)
+                {
+                    _serverLoadLevel = t.GetMethod("LoadLevel", sbf, null,
+                        new Type[] { typeof(string), typeof(GameState), typeof(bool), typeof(GameState) }, null);
+                    _serverSetupCoop = t.GetMethod("SetupCoopSession", sbf);
+                    _serverUsersChanged = t.GetMethod("UsersChanged", sbf, null, Type.EmptyTypes, null);
+                }
+                _fTutorialDismissed = typeof(ClientTutorialPopupController).GetField("m_dismissed", ibf);
+                _fTutorialController = typeof(ClientTutorialPopupController).GetField("m_controller", ibf);
+            }
+            if (_fTimeManagerInst == null)
+            {
+                _fTimeManagerInst = typeof(TimeManager).GetField("s_timeManager", sbf);
+                _fDebugTimeScale = typeof(TimeManager).GetField("m_debugtimeScale", ibf);
+            }
+        }
+
+        /// <summary>
+        /// Sets BOTH Unity Time.timeScale AND Overcooked! 2's TimeManager.m_debugtimeScale (zero-alloc when unchanged).
+        /// TimeManager.Update() overwrites Time.timeScale = m_debugtimeScale every frame; syncing both prevents
+        /// 1.0x real-time 2000-FPS busy-spins during screen transitions and Ready/Go intro countdowns!
+        /// </summary>
+        private static void SetTimeScaleBoth(float scale)
+        {
+            Time.timeScale = scale;
+            try
+            {
+                if (_fTimeManagerInst == null || _fDebugTimeScale == null) EnsureReflection();
+                if (_fTimeManagerInst != null && _fDebugTimeScale != null)
+                {
+                    object tm = _fTimeManagerInst.GetValue(null);
+                    if (tm != null && (!object.ReferenceEquals(tm, _lastSyncedTm) || scale != _lastSyncedDebugScale))
+                    {
+                        _fDebugTimeScale.SetValue(tm, scale);
+                        _lastSyncedTm = tm;
+                        _lastSyncedDebugScale = scale;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>True while Unity/LoadingScreenFlow is transitioning or activating a scene (unsafe for native scene scans).</summary>
+        public static bool IsSceneLoading()
+        {
+            try
+            {
+                if (LoadingScreenFlow.IsLoading) return true;
+            }
+            catch { }
+            string curScene = SceneManager.GetActiveScene().name;
+            return string.IsNullOrEmpty(curScene) || curScene == "Loading"
+                || curScene == "Boot" || curScene == "Ident" || curScene == "StartScreen";
+        }
+
+        /// <summary>True when purely waiting on Unity's background LoadLevelAsync thread with no active screen fade.</summary>
+        public static bool IsWaitingAsyncLoad()
+        {
+            try
+            {
+                if (!LoadingScreenFlow.IsLoading) return false;
+                if (SceneManager.GetActiveScene().name != "Loading") return false;
+                ScreenTransitionManager stm = GameUtils.RequireManager<ScreenTransitionManager>();
+                return (stm == null || stm.IsIdle);
+            }
+            catch { return false; }
         }
 
         private static void InvokeServerLoadLevel(string sceneName)
@@ -68,9 +131,7 @@ namespace OC2StateBridge
             flow = null;
             try
             {
-                string curScene = SceneManager.GetActiveScene().name;
-                if (string.IsNullOrEmpty(curScene) || curScene == "Loading" || curScene == "Boot"
-                    || curScene == "Ident" || curScene == "StartScreen")
+                if (IsSceneLoading())
                 {
                     return false;
                 }
@@ -193,15 +254,22 @@ namespace OC2StateBridge
             try
             {
                 string curScene = SceneManager.GetActiveScene().name;
-                // Wait until Unity actually leaves the old scene and enters the target scene!
-                if (!string.IsNullOrEmpty(_introTargetScene) && curScene != _introTargetScene)
+                bool isLoading = false;
+                try { isLoading = LoadingScreenFlow.IsLoading; } catch { }
+
+                // While LoadingScreenFlow is active or we haven't entered target scene yet, NEVER query
+                // GameUtils.GetFlowController() or FindObjectsOfType (prevents Unity 2017 mid-activation SIGSEGV rc=-11!).
+                // Advance ScreenTransitionManager fades at captureFramerate=25, timeScale=6.0 (0.24s/frame -> 1s fade in 5 frames!).
+                if (isLoading || curScene == "Loading" || curScene == "Boot" || curScene == "Ident" || curScene == "StartScreen"
+                    || (!string.IsNullOrEmpty(_introTargetScene) && curScene != _introTargetScene))
                 {
-                    _introSawUnload = true;
+                    if (isLoading || curScene == "Loading" || (!string.IsNullOrEmpty(_introTargetScene) && curScene != _introTargetScene))
+                        _introSawUnload = true;
                     _paused = false;
                     _stepping = false;
-                    Time.captureFramerate = 0;
-                    Time.timeScale = 8f;
+                    Time.captureFramerate = 25;
                     Time.fixedDeltaTime = 0.02f;
+                    SetTimeScaleBoth(6f);
                     return;
                 }
 
@@ -210,10 +278,10 @@ namespace OC2StateBridge
                 if (flow == null)
                 {
                     _introSawUnload = true;
-                    // Still on loading screen / transition: run unthrottled so scene finishes fast
-                    Time.captureFramerate = 0;
-                    Time.timeScale = 8f;
+                    // Scene activated, waiting for ServerKitchenFlowControllerBase awake/setup
+                    Time.captureFramerate = 25;
                     Time.fixedDeltaTime = 0.02f;
+                    SetTimeScaleBoth(6f);
                     _paused = false;
                     return;
                 }
@@ -226,12 +294,12 @@ namespace OC2StateBridge
                     else
                     {
                         // Still on the OLD scene instance right after LoadLevel/RestartLevel was queued!
-                        // Must NOT freeze timeScale=0 or Unity's scene loader coroutine will stall!
+                        // Advance StartTransitionUp (1.0s) in ~5 frames instead of 1.0x real-time busy-spin.
                         _paused = false;
                         _stepping = false;
-                        Time.captureFramerate = 0;
-                        Time.timeScale = 8f;
+                        Time.captureFramerate = 25;
                         Time.fixedDeltaTime = 0.02f;
+                        SetTimeScaleBoth(6f);
                         return;
                     }
                 }
@@ -264,11 +332,12 @@ namespace OC2StateBridge
                         }
                     }
 
-                    // Fast-forward Ready/Go UI timers cleanly
+                    // Fast-forward Ready/Go UI timers cleanly (~10 frames total at dt=0.24s/frame)
                     _paused = false;
                     _stepping = false;
-                    Time.captureFramerate = 0;
-                    Time.timeScale = 25f;
+                    Time.captureFramerate = 25;
+                    Time.fixedDeltaTime = 0.02f;
+                    SetTimeScaleBoth(6f);
                     if (log != null && Time.realtimeSinceStartup - _lastIntroLogTime > 3f)
                     {
                         _lastIntroLogTime = Time.realtimeSinceStartup;
@@ -290,8 +359,8 @@ namespace OC2StateBridge
                     _lastSlimmedScene = curScene;
                     StripVisualsAndAudio();
                 }
-                Time.timeScale = 0f;
                 Time.fixedDeltaTime = 0.02f;
+                SetTimeScaleBoth(0f);
                 InputInjector.ForceRehook(log);
                 InputInjector.ZeroAllInputs();
                 StateExtractor.InvalidateSceneCache();
@@ -315,9 +384,9 @@ namespace OC2StateBridge
                 _introTargetScene = scene;
                 _introSawUnload = false;
                 _autoSkipIntro = true;
-                Time.captureFramerate = 0;
-                Time.timeScale = 8f;
+                Time.captureFramerate = 25;
                 Time.fixedDeltaTime = 0.02f;
+                SetTimeScaleBoth(6f);
                 EnsureTwoPlayerCoop(log);
                 MultiplayerController mc = GameUtils.RequireManager<MultiplayerController>();
                 if (mc != null) mc.StopSynchronisation();
@@ -456,12 +525,6 @@ namespace OC2StateBridge
                 _paused = false;
                 _stepping = false;
                 _stepCallback = null;
-                _introTargetScene = sceneName;
-                _introSawUnload = (curScene != sceneName);
-                _autoSkipIntro = true;
-                Time.captureFramerate = 0;
-                Time.timeScale = 8f;
-                Time.fixedDeltaTime = 0.02f;
                 GameSession session = GameUtils.GetGameSession();
                 if (session == null || session.Progress == null
                     || session.TypeSettings.Type != GameSession.GameType.Cooperative)
@@ -482,6 +545,13 @@ namespace OC2StateBridge
                         ServerGameSetup.Mode = GameMode.Campaign;
                     EnsureTwoPlayerCoop(log);
                 }
+
+                _introTargetScene = sceneName;
+                _introSawUnload = (curScene != sceneName);
+                _autoSkipIntro = true;
+                Time.captureFramerate = 25;
+                Time.fixedDeltaTime = 0.02f;
+                SetTimeScaleBoth(6f);
 
                 SceneDirectoryData dir = session.Progress.GetSceneDirectory();
                 if (dir == null || dir.Scenes == null)
@@ -728,13 +798,8 @@ namespace OC2StateBridge
 
         public static void MaintainHeadless()
         {
-            if (!_headless || _autoSkipIntro) return;
+            if (!_headless || _autoSkipIntro || IsSceneLoading()) return;
             string curScene = SceneManager.GetActiveScene().name;
-            if (string.IsNullOrEmpty(curScene) || curScene == "Loading" || curScene == "Boot"
-                || curScene == "Ident" || curScene == "StartScreen")
-            {
-                return;
-            }
             if (curScene != _lastSlimmedScene)
             {
                 _lastSlimmedScene = curScene;
@@ -753,32 +818,35 @@ namespace OC2StateBridge
 
         public static void ApplyTimeScale()
         {
-            if (_autoSkipIntro)
+            bool isLoading = false;
+            try { isLoading = LoadingScreenFlow.IsLoading; } catch { }
+            if (_autoSkipIntro || isLoading)
             {
-                // Intro skip / scene loading must NEVER be frozen at 0!
-                if (Time.timeScale < 1f) Time.timeScale = 8f;
+                // Intro skip / scene loading must NEVER be frozen at 0 or reset to 1.0x by TimeManager.Update()!
+                Time.captureFramerate = 25;
                 Time.fixedDeltaTime = 0.02f;
+                SetTimeScaleBoth(6f);
                 return;
             }
             if (SkillExecutor.IsActive)
             {
                 // Crisp 12.5Hz Update (captureFramerate=25, timeScale=2.0 -> dt=0.08s) + 50Hz FixedUpdate (4 x 0.02s PhysX ticks)
-                Time.timeScale = SkillTimeScale;
+                SetTimeScaleBoth(SkillTimeScale);
                 Time.fixedDeltaTime = 0.02f;
                 return;
             }
             if (_paused && !_stepping)
             {
-                Time.timeScale = 0f;
+                SetTimeScaleBoth(0f);
                 return;
             }
             if (_desiredTimeScale == 1f)
             {
-                if (Time.timeScale == 0f) Time.timeScale = 1f;
+                if (Time.timeScale == 0f || _lastSyncedDebugScale != 1f) SetTimeScaleBoth(1f);
                 Time.fixedDeltaTime = 0.02f;
                 return;
             }
-            Time.timeScale = _desiredTimeScale;
+            SetTimeScaleBoth(_desiredTimeScale);
             Time.fixedDeltaTime = 0.02f;
         }
     }

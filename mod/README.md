@@ -45,7 +45,8 @@
 - `LOADLEVEL <scene>` / `RESET` → `OK`
 - `GET_STATUS` → 零 PhysX 轻量状态 JSON（切关轮询专用，规避卸载期段错误）
 - `GET_LEVELINFO_FRESH` → 关卡配方树与基础信息 JSON
-- `STEP_SKILL_2P <op0> <tid0> <dx0> <dz0> <op1> <tid1> <dx1> <dz1> <max_dt>` → 单次 RTT 双厨并发技能推进并返回 `v4` 快照
+- `GET_V4` → 全量动态实体 / 平台（含 `board_pos / on_mask / p_int`） / 9×9 Ego 地形快照
+- `STEP_SKILL_2P <op0> <tid0> <dx0> <dz0> <op1> <tid1> <dx1> <dz1> <max_dt>` → 单次 RTT 双厨并发技能推进并返回 `v4` 快照 + `skill_meta`
 - `QUIT` → 优雅退出当前实例
 
 ## 构建与部署

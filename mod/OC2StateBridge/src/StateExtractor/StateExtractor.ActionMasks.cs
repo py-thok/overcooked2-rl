@@ -16,46 +16,14 @@ namespace OC2StateBridge
         private static int ComputeRawMoveOk(GameObject pgo, bool isPiloting)
         {
             if (pgo == null || isPiloting) return 0xFF;
-            int bits = 0;
-            Vector3 pos = pgo.transform.position;
-            int lm, om;
-            GetPhysicsMasks(out lm, out om);
-            bool onSinking = IsPointOnSinkingFloor(pos, lm);
-            float exactFy0;
-            bool onLedgeLip = (!onSinking && !TryGetFloorY(pos, pos.y, lm, out exactFy0));
-            float fy; Vector2 tv;
-            byte fl = ProbeCellFast(pos, pos.y, lm, om, out fy, out tv);
-            tv = SkillExecutor.GetLiveChefTravelatorVel(pgo, ((fl & 16) != 0) ? tv : Vector2.zero);
-            bool hasTrav = (!onSinking && tv.sqrMagnitude > 0.25f);
-            PlayerControls pc = hasTrav ? pgo.GetComponent<PlayerControls>() : null;
-            float runSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
-            for (int i = 0; i < 8; i++)
+            try
             {
-                float ang = i * 45f * Mathf.Deg2Rad;
-                Vector3 dir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
-                bool ok = true;
-                try
-                {
-                    if (onSinking)
-                        ok = SkillExecutor.IsSafeEscapeFromSinkingPublic(pos, dir, lm, om);
-                    else if (onLedgeLip)
-                    {
-                        Vector3 recPt = new Vector3(pos.x + dir.x * 0.45f, pos.y, pos.z + dir.z * 0.45f);
-                        float rFy;
-                        ok = TryGetFloorY(recPt, pos.y, lm, out rFy) &&
-                             rFy >= pos.y - 0.55f &&
-                             !HasSolidObstacleAtPublic(recPt, rFy, om) &&
-                             !IsPointOpenChasm(new Vector3(recPt.x, rFy, recPt.z), rFy, lm, om);
-                    }
-                    else if (hasTrav)
-                        ok = SkillExecutor.IsSafeTravelatorRawMove(pos, dir, tv, runSpd, pgo);
-                    else
-                        ok = SkillExecutor.IsSafeStepDirection(pos, dir, true, pgo);
-                }
-                catch { ok = true; }
-                if (ok) bits |= (1 << i);
+                return SkillExecutor.ComputeRawMoveOkMask(pgo);
             }
-            return bits;
+            catch
+            {
+                return 0xFF;
+            }
         }
 
         public static bool IsChefTeleporting(GameObject pgo)
@@ -116,7 +84,7 @@ namespace OC2StateBridge
             return ci != null && ci.CanInteract(pgo);
         }
 
-        private static bool CanObjectBeThrown(GameObject go)
+        internal static bool CanObjectBeThrown(GameObject go)
         {
             if (go == null) return false;
             ServerThrowableItem sti = go.GetComponent<ServerThrowableItem>();
@@ -436,10 +404,6 @@ namespace OC2StateBridge
                             if (hostKind == "chopping_board" && hostGo != null && ic.WorkableItem != null)
                             {
                                 canWrk = CanInteractNow(hostGo, pgo);
-                                if (!canWrk && ic.ServerWorkable != null && !ic.ServerWorkable.HasFinished())
-                                {
-                                    canWrk = true;
-                                }
                             }
                         }
                     }

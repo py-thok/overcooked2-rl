@@ -170,16 +170,23 @@ namespace OC2StateBridge
                 }
             }
 
-            InputInjector.EnsureHooked(Logger);
+            if (!EnvControl.AutoSkipIntro && !EnvControl.IsSceneLoading())
+            {
+                InputInjector.EnsureHooked(Logger);
+            }
             _server.DrainActions(DispatchCommand);
             _server.DrainSync(DispatchSync);
             EnvControl.TickPendingLoad(Logger);
 
-            // Event-driven ~0%-CPU pause wait: blocks up to 100ms (still 450x faster than 45s watchdog)
-            // and wakes in <0.05ms as soon as Python sends the next TCP command!
+            // Event-driven ~0%-CPU pause/async-load wait: blocks up to 100ms when paused (or 5ms during LoadLevelAsync
+            // so the main thread yields instead of busy-spinning at 2000 FPS) and wakes in <0.05ms on TCP commands!
             if (EnvControl.IsPaused && !EnvControl.IsStepping && !EnvControl.AutoSkipIntro && !_server.HasPendingWork)
             {
                 _server.WaitForWork(100);
+            }
+            else if (EnvControl.IsWaitingAsyncLoad() && !_server.HasPendingWork)
+            {
+                _server.WaitForWork(5);
             }
             else if (!_server.HasClient && !EnvControl.IsStepping && !EnvControl.AutoSkipIntro && !_server.HasPendingWork)
             {
@@ -213,9 +220,8 @@ namespace OC2StateBridge
             else if (req.Command == "GET_V4")
             {
                 InputInjector.ForceRehook(Logger);
-                string json = StateExtractor.CollectStepV4(null);
-                _server.PublishState(json);
-                req.Complete(json);
+                System.Text.StringBuilder sb = StateExtractor.CollectStepV4Builder(null);
+                _server.CompleteStateFromBuilder(req, sb);
             }
             else if (req.Command == "GET_FRESH")
             {
@@ -227,28 +233,11 @@ namespace OC2StateBridge
             }
             else if (req.Command.StartsWith("STEP_SKILL_2P "))
             {
-                // Format: STEP_SKILL_2P op0 tid0 dx0 dz0 op1 tid1 dx1 dz1 max_dt
-                string[] parts = req.Command.Substring(14).Trim().Split(' ');
-                var inv = System.Globalization.CultureInfo.InvariantCulture;
-                int op0 = 0, tid0 = 0, op1 = 0, tid1 = 0;
-                float dx0 = 0f, dz0 = 0f, dx1 = 0f, dz1 = 0f, maxDt = 1.0f;
-                if (parts.Length >= 9)
-                {
-                    int.TryParse(parts[0], out op0);
-                    int.TryParse(parts[1], out tid0);
-                    float.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out dx0);
-                    float.TryParse(parts[3], System.Globalization.NumberStyles.Float, inv, out dz0);
-                    int.TryParse(parts[4], out op1);
-                    int.TryParse(parts[5], out tid1);
-                    float.TryParse(parts[6], System.Globalization.NumberStyles.Float, inv, out dx1);
-                    float.TryParse(parts[7], System.Globalization.NumberStyles.Float, inv, out dz1);
-                    float.TryParse(parts[8], System.Globalization.NumberStyles.Float, inv, out maxDt);
-                }
-                SkillExecutor.StartSkillStep(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, delegate (string json)
-                {
-                    _server.PublishState(json);
-                    req.Complete(json);
-                }, Logger);
+                // Format: STEP_SKILL_2P op0 tid0 dx0 dz0 op1 tid1 dx1 dz1 max_dt (zero-alloc ASCII parser)
+                int op0, tid0, op1, tid1;
+                float dx0, dz0, dx1, dz1, maxDt;
+                ParseSkillStep2P(req.Command, out op0, out tid0, out dx0, out dz0, out op1, out tid1, out dx1, out dz1, out maxDt);
+                SkillExecutor.StartSkillStepBuilder(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, req, _server, Logger);
             }
             else if (req.Command.StartsWith("STEP_SYNC "))
             {
@@ -445,8 +434,105 @@ namespace OC2StateBridge
             if (_server != null) _server.Stop();
         }
 
+        private static bool TryParseIntToken(string s, ref int pos, out int val)
+        {
+            val = 0;
+            int n = s.Length;
+            while (pos < n && s[pos] == ' ') pos++;
+            if (pos >= n) return false;
+            bool neg = false;
+            if (s[pos] == '-') { neg = true; pos++; }
+            else if (s[pos] == '+') { pos++; }
+            int start = pos;
+            long acc = 0;
+            while (pos < n)
+            {
+                char c = s[pos];
+                if (c < '0' || c > '9') break;
+                acc = acc * 10 + (c - '0');
+                pos++;
+            }
+            if (pos == start) return false;
+            val = (int)(neg ? -acc : acc);
+            return true;
+        }
+
+        private static bool TryParseFloatToken(string s, ref int pos, out float val)
+        {
+            val = 0f;
+            int n = s.Length;
+            while (pos < n && s[pos] == ' ') pos++;
+            if (pos >= n) return false;
+            bool neg = false;
+            if (s[pos] == '-') { neg = true; pos++; }
+            else if (s[pos] == '+') { pos++; }
+            int start = pos;
+            double acc = 0.0;
+            while (pos < n)
+            {
+                char c = s[pos];
+                if (c < '0' || c > '9') break;
+                acc = acc * 10.0 + (c - '0');
+                pos++;
+            }
+            if (pos < n && s[pos] == '.')
+            {
+                pos++;
+                double frac = 0.1;
+                while (pos < n)
+                {
+                    char c = s[pos];
+                    if (c < '0' || c > '9') break;
+                    acc += (c - '0') * frac;
+                    frac *= 0.1;
+                    pos++;
+                }
+            }
+            if (pos < n && (s[pos] == 'e' || s[pos] == 'E')) return false;
+            if (pos == start) return false;
+            val = (float)(neg ? -acc : acc);
+            return true;
+        }
+
+        private static void ParseSkillStep2P(
+            string cmd,
+            out int op0, out int tid0, out float dx0, out float dz0,
+            out int op1, out int tid1, out float dx1, out float dz1, out float maxDt)
+        {
+            op0 = 0; tid0 = 0; op1 = 0; tid1 = 0;
+            dx0 = 0f; dz0 = 0f; dx1 = 0f; dz1 = 0f; maxDt = 1.0f;
+            int pos = 14;
+            if (TryParseIntToken(cmd, ref pos, out op0) &&
+                TryParseIntToken(cmd, ref pos, out tid0) &&
+                TryParseFloatToken(cmd, ref pos, out dx0) &&
+                TryParseFloatToken(cmd, ref pos, out dz0) &&
+                TryParseIntToken(cmd, ref pos, out op1) &&
+                TryParseIntToken(cmd, ref pos, out tid1) &&
+                TryParseFloatToken(cmd, ref pos, out dx1) &&
+                TryParseFloatToken(cmd, ref pos, out dz1) &&
+                TryParseFloatToken(cmd, ref pos, out maxDt))
+            {
+                return;
+            }
+            string[] parts = cmd.Substring(14).Trim().Split(' ');
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            if (parts.Length >= 9)
+            {
+                int.TryParse(parts[0], out op0);
+                int.TryParse(parts[1], out tid0);
+                float.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out dx0);
+                float.TryParse(parts[3], System.Globalization.NumberStyles.Float, inv, out dz0);
+                int.TryParse(parts[4], out op1);
+                int.TryParse(parts[5], out tid1);
+                float.TryParse(parts[6], System.Globalization.NumberStyles.Float, inv, out dx1);
+                float.TryParse(parts[7], System.Globalization.NumberStyles.Float, inv, out dz1);
+                float.TryParse(parts[8], System.Globalization.NumberStyles.Float, inv, out maxDt);
+            }
+        }
+
         private void LateUpdate()
         {
+            if (EnvControl.AutoSkipIntro) EnvControl.TickIntroSkip(Logger);
             EnvControl.ApplyTimeScale();
         }
     }

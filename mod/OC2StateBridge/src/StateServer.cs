@@ -38,6 +38,10 @@ namespace OC2StateBridge
         }
 
         private readonly object _stateLock = new object();
+        private readonly UTF8Encoding _stateUtf8 = new UTF8Encoding(false);
+        private char[] _stateCharBuf = new char[32768];
+        private byte[] _latestStateBytes = new byte[65536];
+        private int _latestStateLen = 0;
         private string _latestState = "{}";
         private string _latestStations = "{}";
         private string _latestLevelInfo = "{}";
@@ -85,6 +89,7 @@ namespace OC2StateBridge
         {
             public string Command;
             public string Response;
+            public bool UseLatestStateBytes;
             // Set by the TCP thread when it gave up waiting: the main thread must NOT start executing it
             // (otherwise a stale STEP/STATUS would run later and its reply could be mistaken for the next one).
             public volatile bool Abandoned;
@@ -96,6 +101,18 @@ namespace OC2StateBridge
                 lock (_doneLock)
                 {
                     Response = response;
+                    UseLatestStateBytes = false;
+                    _done = true;
+                    Monitor.PulseAll(_doneLock);
+                }
+            }
+
+            public void CompleteWithLatestStateBytes()
+            {
+                lock (_doneLock)
+                {
+                    Response = null;
+                    UseLatestStateBytes = true;
                     _done = true;
                     Monitor.PulseAll(_doneLock);
                 }
@@ -148,7 +165,60 @@ namespace OC2StateBridge
 
         public void PublishState(string json)
         {
-            lock (_stateLock) { _latestState = json; }
+            lock (_stateLock)
+            {
+                _latestState = json;
+                _latestStateLen = 0;
+            }
+        }
+
+        /// <summary>
+        /// Zero-string UTF-8 snapshot publish + completion directly from StateExtractor's reusable StringBuilder
+        /// (eliminates ~30KB/step leaked UTF-16 string allocation under GC_DONT_GC=1).
+        /// </summary>
+        public void CompleteStateFromBuilder(SyncRequest req, StringBuilder sb)
+        {
+            int len = sb != null ? sb.Length : 0;
+            lock (_stateLock)
+            {
+                if (len > _stateCharBuf.Length)
+                    _stateCharBuf = new char[Math.Max(len, _stateCharBuf.Length * 2)];
+                if (len > 0) sb.CopyTo(0, _stateCharBuf, 0, len);
+                int maxBytes = _stateUtf8.GetMaxByteCount(len) + 1;
+                if (maxBytes > _latestStateBytes.Length)
+                    _latestStateBytes = new byte[Math.Max(maxBytes, _latestStateBytes.Length * 2)];
+                int n = len > 0 ? _stateUtf8.GetBytes(_stateCharBuf, 0, len, _latestStateBytes, 0) : 0;
+                _latestStateBytes[n++] = (byte)'\n';
+                _latestStateLen = n;
+            }
+            if (req != null) req.CompleteWithLatestStateBytes();
+        }
+
+        private void WriteLatestStateFast(NetworkStream stream, UTF8Encoding enc, ref byte[] txBuf)
+        {
+            int n;
+            string fallback = null;
+            lock (_stateLock)
+            {
+                n = _latestStateLen;
+                if (n > 0)
+                {
+                    if (txBuf.Length < n) txBuf = new byte[Math.Max(n, txBuf.Length * 2)];
+                    Buffer.BlockCopy(_latestStateBytes, 0, txBuf, 0, n);
+                }
+                else
+                {
+                    fallback = _latestState;
+                }
+            }
+            if (n > 0)
+            {
+                stream.Write(txBuf, 0, n);
+            }
+            else
+            {
+                WriteLineFast(stream, enc, fallback, ref txBuf);
+            }
         }
 
         public void PublishStations(string json)
@@ -289,9 +359,7 @@ namespace OC2StateBridge
 
                         if (line == "GET")
                         {
-                            string snapshot;
-                            lock (_stateLock) { snapshot = _latestState; }
-                            WriteLineFast(stream, enc, snapshot, ref txBuf);
+                            WriteLatestStateFast(stream, enc, ref txBuf);
                         }
                         else if (line == "STATIONS")
                         {
@@ -316,9 +384,19 @@ namespace OC2StateBridge
                             SyncRequest req = new SyncRequest { Command = line };
                             EnqueueSync(req);
                             bool ok = req.WaitDone(15000);
-                            string resp = ok ? req.Response : null;
-                            if (!ok) req.Abandoned = true;
-                            WriteLineFast(stream, enc, resp ?? "{\"error\":\"timeout\"}", ref txBuf);
+                            if (!ok)
+                            {
+                                req.Abandoned = true;
+                                WriteLineFast(stream, enc, "{\"error\":\"timeout\"}", ref txBuf);
+                            }
+                            else if (req.UseLatestStateBytes)
+                            {
+                                WriteLatestStateFast(stream, enc, ref txBuf);
+                            }
+                            else
+                            {
+                                WriteLineFast(stream, enc, req.Response ?? "{\"error\":\"timeout\"}", ref txBuf);
+                            }
                         }
                         else if (line.StartsWith("PAUSE ") || line.StartsWith("HEADLESS ") || line.StartsWith("CONFIG "))
                         {

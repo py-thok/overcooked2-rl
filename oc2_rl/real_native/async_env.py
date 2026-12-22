@@ -49,7 +49,7 @@ from oc2_rl.real_native.native_obs import (
 )
 
 MAX_TRUNCS_PER_CHUNK = 4
-_INFER_GRAPH_BUCKETS = (8, 16, 24, 32, 48)
+_INFER_GRAPH_BUCKETS = (4, 8, 12, 16, 24, 32, 48)
 
 
 class _CudaGraphActorRunner:
@@ -90,6 +90,14 @@ class _CudaGraphActorRunner:
         self.gv_np = self.gv_pin.numpy()
         self.am_np = self.am_pin.numpy()
         self.h_np = self.h_pin.numpy()
+
+        # Preallocated pinned CPU output buffers (3 async D2H + 1 stream.synchronize instead of 3 blocking .cpu() syncs!)
+        self.acts_out_pin = torch.empty((self.max_b * 2,), dtype=torch.int64, pin_memory=True)
+        self.logp_out_pin = torch.empty((self.max_b * 2,), dtype=torch.float32, pin_memory=True)
+        self.hout_out_pin = torch.empty((self.max_b * 2, self.hidden_dim), dtype=torch.float32, pin_memory=True)
+        self.acts_out_np = self.acts_out_pin.numpy()
+        self.logp_out_np = self.logp_out_pin.numpy()
+        self.hout_out_np = self.hout_out_pin.numpy()
 
         # Pre-capture one static CUDA Graph per bucket size on `stream`
         self._graphs: Dict[int, Dict[str, Any]] = {}
@@ -153,13 +161,14 @@ class _CudaGraphActorRunner:
             slot["h"].copy_(self.h_pin[:K].reshape(1, K * 2, self.hidden_dim), non_blocking=True)
             slot["graph"].replay()
             n2 = B * 2
-            acts_cpu = slot["acts"][:n2].cpu()
-            logp_cpu = slot["logp"][:n2].cpu()
-            hout_cpu = slot["h_out"][0, :n2].float().cpu()
+            self.acts_out_pin[:n2].copy_(slot["acts"][:n2], non_blocking=True)
+            self.logp_out_pin[:n2].copy_(slot["logp"][:n2], non_blocking=True)
+            self.hout_out_pin[:n2].copy_(slot["h_out"][0, :n2].float(), non_blocking=True)
+            self.stream.synchronize()
         return (
-            acts_cpu.numpy().reshape(B, 2),
-            logp_cpu.numpy().reshape(B, 2),
-            hout_cpu.numpy().reshape(B, 2, self.hidden_dim),
+            self.acts_out_np[:n2].reshape(B, 2),
+            self.logp_out_np[:n2].reshape(B, 2),
+            self.hout_out_np[:n2].reshape(B, 2, self.hidden_dim),
         )
 
 
@@ -983,7 +992,7 @@ class AsyncNativeV4Pool:
                                 self._run_infer_batch(pending_infer)
                                 pending_infer.clear()
                         elif tag == "TRAJ_READY":
-                            _, loc_i, g_i, slot_id, min_pv, max_pv, ep_recs, shard_rss, chunk_wall, chunk_diag = msg
+                            _, loc_i, g_i, slot_id, min_pv, ep_recs, shard_rss, chunk_wall, chunk_diag = msg
                             dom_scene, c_stl, c_mov, c_fall = chunk_diag[:4]
                             c_incap = int(chunk_diag[4]) if len(chunk_diag) > 4 else 0
                             c_cdm = float(chunk_diag[5]) if len(chunk_diag) > 5 else 0.0

@@ -390,6 +390,68 @@ class FactoredEpisodicNoveltyTracker:
                 changed.append(float(np.linalg.norm(sub_a - zb[s:end])) > delta_tol)
         return z_eff, changed
 
+    def advance_trajectory(
+        self,
+        env_idx: int,
+        z_before_seq: np.ndarray,
+        z_after_seq: np.ndarray,
+        done_seq: np.ndarray,
+        last_z: np.ndarray,
+        z_eff_out: np.ndarray,
+        chg_out: Sequence[np.ndarray],
+        col_idx: int,
+        delta_tol: float = 1e-3,
+    ) -> None:
+        """Exact fast trajectory-level HWM advance (bit-identical to step-by-step `advance_one`, skipping unchanged steps)."""
+        e = int(env_idx)
+        T = int(z_after_seq.shape[0])
+        done_idxs = np.flatnonzero(done_seq)
+        # Build contiguous episode segments [s0, s1) ending at each done step (inclusive) and trailing tail.
+        seg_start = 0
+        seg_ends = [int(di) + 1 for di in done_idxs]
+        if seg_start < T and (not seg_ends or seg_ends[-1] < T):
+            seg_ends.append(T)
+        done_set = set(int(di) for di in done_idxs)
+
+        for seg_end in seg_ends:
+            if seg_end > seg_start:
+                za_seg = z_after_seq[seg_start:seg_end]
+                zb_seg = z_before_seq[seg_start:seg_end]
+                z_eff_out[seg_start:seg_end, col_idx] = za_seg
+                for g, (s, end) in enumerate(self.slices):
+                    sub_a = za_seg[:, s:end]
+                    if self.monotonic:
+                        prev = self._hwm[g][e]
+                        # Fast skip: if no step in this episode segment exceeds `prev`, fill constant HWM in 1 C call!
+                        if not np.any(sub_a > prev[None, :]):
+                            z_eff_out[seg_start:seg_end, col_idx, s:end] = prev
+                        else:
+                            cand_ts = np.flatnonzero(np.any(sub_a > prev[None, :], axis=-1))
+                            cursor = 0
+                            for rel_t in cand_ts:
+                                rt = int(rel_t)
+                                if rt > cursor:
+                                    z_eff_out[seg_start + cursor : seg_start + rt, col_idx, s:end] = prev
+                                nxt = np.maximum(prev, sub_a[rt])
+                                z_eff_out[seg_start + rt, col_idx, s:end] = nxt
+                                if float(np.linalg.norm(nxt - prev)) > delta_tol:
+                                    prev = nxt
+                                    self._hwm[g][e] = prev
+                                    chg_out[g][seg_start + rt, col_idx] = 1.0
+                                cursor = rt + 1
+                            if cursor < (seg_end - seg_start):
+                                z_eff_out[seg_start + cursor : seg_end, col_idx, s:end] = prev
+                    else:
+                        norms = np.linalg.norm(sub_a - zb_seg[:, s:end], axis=-1)
+                        chg_out[g][seg_start:seg_end, col_idx] = (norms > delta_tol).astype(np.float32)
+            # If this segment ended with done[seg_end - 1], reset & seed HWM identically to advance_one loop
+            last_t = seg_end - 1
+            if last_t in done_set:
+                self.reset_hwm_env(e)
+                nxt_cs = z_before_seq[last_t + 1] if (last_t + 1 < T) else last_z
+                self.seed_hwm_one(e, nxt_cs)
+            seg_start = seg_end
+
     def score_advanced_one(
         self,
         env_idx: int,

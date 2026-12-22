@@ -176,6 +176,7 @@ class PreLNTransformerBlock(nn.Module):
         x: torch.Tensor,
         key_padding_mask: torch.Tensor,
         attn_bias: Optional[torch.Tensor] = None,
+        sdpa_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         N, K, D = x.shape
         h = self.ln1(x)
@@ -184,10 +185,11 @@ class PreLNTransformerBlock(nn.Module):
         v = self.v_proj(h).view(N, K, self.n_heads, self.head_dim).transpose(1, 2)
         q = q * self.attn_scale.clamp(0.5, 3.0).to(q.dtype)
         # key_padding_mask is True for padded tokens (col 0 is always valid).
-        if attn_bias is None:
-            sdpa_mask: torch.Tensor = ~key_padding_mask[:, None, None, :]
-        else:
-            sdpa_mask = attn_bias.to(q.dtype).masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
+        if sdpa_mask is None:
+            if attn_bias is None:
+                sdpa_mask = ~key_padding_mask[:, None, None, :]
+            else:
+                sdpa_mask = attn_bias.to(q.dtype).masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
         attn_out = F.scaled_dot_product_attention(
             q,
             k,
@@ -433,6 +435,7 @@ class NativeV4PointerActor(nn.Module):
         entities: torch.Tensor,     # (N, K, D_ENT or D_ENT_V414)
         entity_mask: torch.Tensor,  # (N, K) True=valid
         globals_vec: torch.Tensor,  # (N, D_GLOB)
+        precomputed_edges: Optional[torch.Tensor] = None,  # (N, K, K, PAIR_EDGE_DIM)
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         cnn_feat = self.cnn(ego_grid)
         h = self.ent_proj(entities[..., :D_ENT])
@@ -443,10 +446,15 @@ class NativeV4PointerActor(nn.Module):
         pad_mask = ~valid
         attn_bias: Optional[torch.Tensor] = None
         if self.pair_kernel is not None and self.pair_rel is not None:
-            edges = self.pair_kernel(entities, valid)
+            edges = precomputed_edges if precomputed_edges is not None else self.pair_kernel(entities, valid)
             h, attn_bias = self.pair_rel(h, pad_mask, edges)
+        sdpa_mask = (
+            ~pad_mask[:, None, None, :]
+            if attn_bias is None
+            else attn_bias.to(h.dtype).masked_fill(pad_mask[:, None, None, :], float("-inf"))
+        )
         for blk in self.blocks:
-            h = blk(h, key_padding_mask=pad_mask, attn_bias=attn_bias)
+            h = blk(h, key_padding_mask=pad_mask, sdpa_mask=sdpa_mask)
         h = self.final_ln(h)  # (N, K, d)
 
         q = self.pool_q_norm(self.pool_q(g)).unsqueeze(1)
@@ -470,14 +478,17 @@ class NativeV4PointerActor(nn.Module):
         globals_vec: torch.Tensor,  # (B, L, D_GLOB)
         h_in: torch.Tensor,         # (1, B, hidden_dim)
         resets: Optional[torch.Tensor] = None,  # (B, L) float 1.0 where episode reset BEFORE step t
+        precomputed_edges: Optional[torch.Tensor] = None,  # (B, L, K, K, PAIR_EDGE_DIM)
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, L, K, De = entities.shape
         M = B * L
+        edges_flat = precomputed_edges.reshape(M, K, K, PAIR_EDGE_DIM) if precomputed_edges is not None else None
         feat_flat, h_ent_flat = self.encode_frame(
             ego_grid.reshape(M, *ego_grid.shape[2:]),
             entities.reshape(M, K, De),
             entity_mask.reshape(M, K),
             globals_vec.reshape(M, D_GLOB),
+            precomputed_edges=edges_flat,
         )
         feat = feat_flat.reshape(B, L, self.hidden_dim)
 
@@ -502,6 +513,9 @@ class NativeV4PointerActor(nn.Module):
         ptr = torch.einsum("msd,mkd->mks", sq, ek) * ptr_sc
         ptr = ptr + self.ent_skill_bias(h_ent_flat)  # (M, K, 3)
         ptr_flat = ptr.reshape(M, K * NUM_ENTITY_SKILLS)
+        if K < MAX_ENT:
+            pad_ptr = ptr_flat.new_zeros((M, (MAX_ENT - K) * NUM_ENTITY_SKILLS))
+            ptr_flat = torch.cat([ptr_flat, pad_ptr], dim=-1)
         esc_flat = self.escape_head(out_flat)  # (M, 9)
         raw_logits = torch.cat([ptr_flat, esc_flat], dim=-1)
         if self.logit_softcap > 0.0:
@@ -575,6 +589,7 @@ class NativeV4IndependentDualCritic(nn.Module):
         emask0: torch.Tensor,      # (N, K) True=valid
         g0: torch.Tensor,          # (N, D_GLOB)
         g1: torch.Tensor,          # (N, D_GLOB)
+        precomputed_edges: Optional[torch.Tensor] = None,  # (N, K, K, PAIR_EDGE_DIM)
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         c0 = self.cnn(ego0)
         c1 = self.cnn(ego1)
@@ -584,10 +599,15 @@ class NativeV4IndependentDualCritic(nn.Module):
         pad_mask = ~valid
         attn_bias: Optional[torch.Tensor] = None
         if self.pair_kernel is not None and self.pair_rel is not None:
-            edges = self.pair_kernel(ent0, valid)
+            edges = precomputed_edges if precomputed_edges is not None else self.pair_kernel(ent0, valid)
             h, attn_bias = self.pair_rel(h, pad_mask, edges)
+        sdpa_mask = (
+            ~pad_mask[:, None, None, :]
+            if attn_bias is None
+            else attn_bias.to(h.dtype).masked_fill(pad_mask[:, None, None, :], float("-inf"))
+        )
         for blk in self.blocks:
-            h = blk(h, key_padding_mask=pad_mask, attn_bias=attn_bias)
+            h = blk(h, key_padding_mask=pad_mask, sdpa_mask=sdpa_mask)
         h = self.final_ln(h)
 
         p0_tok = h[:, 0, :]
@@ -634,11 +654,13 @@ class NativeRealMAPPOAgent(nn.Module):
         entities: torch.Tensor,     # (E, 2, K, D_ENT)
         entity_mask: torch.Tensor,  # (E, 2, K)
         globals_vec: torch.Tensor,  # (E, 2, D_GLOB)
+        precomputed_edges0: Optional[torch.Tensor] = None,  # (E, K, K, PAIR_EDGE_DIM)
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.critic(
             ego_grid[:, 0], ego_grid[:, 1],
             entities[:, 0], entity_mask[:, 0],
             globals_vec[:, 0], globals_vec[:, 1],
+            precomputed_edges=precomputed_edges0,
         )
 
     def act_actor_only(

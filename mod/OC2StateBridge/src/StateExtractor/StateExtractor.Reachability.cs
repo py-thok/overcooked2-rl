@@ -93,26 +93,42 @@ namespace OC2StateBridge
                 return !float.IsNaN(cached);
             }
             Vector3 worldPt = new Vector3(gx * REACH_CELL, refY, gz * REACH_CELL);
-            byte fl = ProbeCellFast(worldPt, refY, lm, om, out floorY, out travVel);
-            // ProbeCellFast already confirmed !isHazard and !solidHigh && !counterLow (r=0.24m).
-            // Require exact center floor (or narrow bridged seam) so SphereCast(0.24m) never marks cliff-edge air
-            // as walkable, without repeating redundant OverlapSphere checks!
+            travVel = Vector2.zero;
             bool ok = false;
-            if ((fl & 1) != 0)
+            bool hasTrav = false;
+            Collider exactCol;
+            if (HasExactFloorPointWithCol(worldPt, refY, lm, out floorY, out exactCol))
             {
-                Vector3 floorPt = new Vector3(worldPt.x, floorY, worldPt.z);
-                float exactFy;
-                if (HasExactFloorPoint(floorPt, floorY, lm, out exactFy))
+                // Fast exact-floor path (~95% of walkable cells): 1 Raycast + 1 OverlapSphere (skips SphereCast + duplicate raycast!)
+                if (!HasHazardTriggerAt(new Vector3(worldPt.x, floorY + 0.30f, worldPt.z), 0.25f) &&
+                    !HasReachTorsoObstacle(worldPt.x, floorY, worldPt.z, exactCol, om))
                 {
-                    ok = !HasHazardTriggerAt(new Vector3(worldPt.x, exactFy + 0.30f, worldPt.z), 0.25f);
+                    ok = true;
+                    if (_sceneHasTravelators && exactCol != null)
+                    {
+                        IMovingSurface dummySurf;
+                        travVel = EvalTravelatorOnCol(exactCol, worldPt, floorY, null, null, out dummySurf);
+                        hasTrav = (travVel.x * travVel.x + travVel.y * travVel.y > 0.01f);
+                    }
                 }
-                else if (!HasHazardTriggerAt(new Vector3(worldPt.x, floorY + 0.30f, worldPt.z), 0.25f))
+            }
+            else
+            {
+                // Narrow bridged-seam fallback (docked rafts/platforms where exact center misses by <=0.24m)
+                byte fl = ProbeCellFast(worldPt, refY, lm, om, out floorY, out travVel);
+                if ((fl & 1) != 0)
                 {
-                    ok = IsBridgedNarrowSeam(floorPt, floorY, lm);
+                    Vector3 floorPt = new Vector3(worldPt.x, floorY, worldPt.z);
+                    if (!HasHazardTriggerAt(new Vector3(worldPt.x, floorY + 0.30f, worldPt.z), 0.25f) &&
+                        IsBridgedNarrowSeam(floorPt, floorY, lm))
+                    {
+                        ok = true;
+                        hasTrav = ((fl & 16) != 0);
+                    }
                 }
             }
             _probeCache[ck] = ok ? floorY : float.NaN;
-            if (ok && (fl & 16) != 0) _probeTravCache[ck] = travVel;
+            if (ok && hasTrav) _probeTravCache[ck] = travVel;
             return ok;
         }
 
@@ -792,6 +808,13 @@ namespace OC2StateBridge
         /// cross-island ballistic bank touchdown (up to 18.0m for teammates / 10.5m for cross-island stations).
         /// Used by SkillExecutor THROW_AT navigation.
         /// </summary>
+        private static readonly System.Collections.Generic.List<KeyValuePairF> _throwCands =
+            new System.Collections.Generic.List<KeyValuePairF>(64);
+        private static readonly System.Collections.Generic.List<KeyValuePairF> _throwCrossCands =
+            new System.Collections.Generic.List<KeyValuePairF>(32);
+        private static readonly Comparison<KeyValuePairF> _cmpKeyValuePairF =
+            delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); };
+
         public static bool TryFindThrowStand(int ci, Vector3 chefPos, Vector3 tgt, out Vector3 stand, bool targetIsCounter = false)
         {
             stand = tgt;
@@ -804,8 +827,12 @@ namespace OC2StateBridge
             int tom = GetThrowObstacleMask();
             bool sep = (_reachAlias[1] != 0);
             float maxCrossDist = targetIsCounter ? 10.5f : 18.0f;
-            System.Collections.Generic.List<KeyValuePairF> cands = new System.Collections.Generic.List<KeyValuePairF>(64);
-            System.Collections.Generic.List<KeyValuePairF> crossCands = sep ? new System.Collections.Generic.List<KeyValuePairF>(32) : null;
+            float maxCrossDist2 = maxCrossDist * maxCrossDist;
+            float rMin2 = 1.3f * 1.3f;
+            float rMax2 = REACH_THROW_MAX * REACH_THROW_MAX;
+            bool hasTrav = travMap.Count > 0;
+            _throwCands.Clear();
+            _throwCrossCands.Clear();
             foreach (var kv in cells)
             {
                 int fp;
@@ -815,35 +842,47 @@ namespace OC2StateBridge
                 if (dy < -0.55f || dy > 1.35f) continue;
                 int cgx = (int)((kv.Key >> 32) - 1000000);
                 int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
-                Vector3 c = new Vector3(cgx * REACH_CELL, fy, cgz * REACH_CELL);
-                float dT = new Vector2(c.x - tgt.x, c.z - tgt.z).magnitude;
-                float travPen = (travMap.Count > 0 && travMap.ContainsKey(kv.Key)) ? 4.5f : 0f;
-                if (dT >= 1.3f && dT <= REACH_THROW_MAX)
+                float cx = cgx * REACH_CELL;
+                float cz = cgz * REACH_CELL;
+                float dtx = cx - tgt.x;
+                float dtz = cz - tgt.z;
+                float dT2 = dtx * dtx + dtz * dtz;
+                if (dT2 < rMin2 || dT2 > (sep ? maxCrossDist2 : rMax2)) continue;
+                Vector3 c = new Vector3(cx, fy, cz);
+                if (dT2 <= rMax2)
                 {
                     if (targetIsCounter && !IsCounterThrowSafeAt(ci, c, tgt)) continue;
-                    float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
+                    float dT = Mathf.Sqrt(dT2);
+                    float dcx = cx - chefPos.x;
+                    float dcz = cz - chefPos.z;
+                    float dChef = Mathf.Sqrt(dcx * dcx + dcz * dcz);
+                    float travPen = (hasTrav && travMap.ContainsKey(kv.Key)) ? 4.5f : 0f;
                     // Prefer reliable landing distance (<=5.8m) and solid ground over fast travelators!
                     float rangePen = (dT > 5.8f) ? (1.0f + 1.8f * (dT - 5.8f)) : (0.25f * Mathf.Abs(dT - 3.0f));
                     float cost = 0.55f * dChef + rangePen + travPen;
-                    cands.Add(new KeyValuePairF(cost, c));
+                    _throwCands.Add(new KeyValuePairF(cost, c));
                 }
-                else if (sep && dT > 6.6f && dT <= maxCrossDist)
+                else if (sep && dT2 > 6.6f * 6.6f)
                 {
                     if (IsCrossIslandBallisticLandingValid(ci, c, tgt, -0.55f, 1.35f, tom, true))
                     {
-                        float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
+                        float dT = Mathf.Sqrt(dT2);
+                        float dcx = cx - chefPos.x;
+                        float dcz = cz - chefPos.z;
+                        float dChef = Mathf.Sqrt(dcx * dcx + dcz * dcz);
+                        float travPen = (hasTrav && travMap.ContainsKey(kv.Key)) ? 4.5f : 0f;
                         float cost = 0.65f * dChef + 0.35f * dT + travPen;
-                        crossCands.Add(new KeyValuePairF(cost, c));
+                        _throwCrossCands.Add(new KeyValuePairF(cost, c));
                     }
                 }
             }
-            if (cands.Count > 0)
+            if (_throwCands.Count > 0)
             {
-                cands.Sort(delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); });
-                int nCheck = Mathf.Min(cands.Count, 12);
+                _throwCands.Sort(_cmpKeyValuePairF);
+                int nCheck = Mathf.Min(_throwCands.Count, 12);
                 for (int i = 0; i < nCheck; i++)
                 {
-                    Vector3 c = cands[i].Pos;
+                    Vector3 c = _throwCands[i].Pos;
                     Vector3 a = new Vector3(c.x, c.y + 1.45f, c.z);
                     Vector3 b = new Vector3(tgt.x, tgt.y + 1.45f, tgt.z);
                     Vector3 dvec = b - a;
@@ -854,13 +893,13 @@ namespace OC2StateBridge
                         return true;
                     }
                 }
-                stand = cands[0].Pos;
+                stand = _throwCands[0].Pos;
                 return true;
             }
-            if (crossCands != null && crossCands.Count > 0)
+            if (_throwCrossCands.Count > 0)
             {
-                crossCands.Sort(delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); });
-                Vector3 bestBank = crossCands[0].Pos;
+                _throwCrossCands.Sort(_cmpKeyValuePairF);
+                Vector3 bestBank = _throwCrossCands[0].Pos;
                 Vector3 toT = new Vector3(tgt.x - bestBank.x, 0f, tgt.z - bestBank.z);
                 float tmag = toT.magnitude;
                 // Nudge target stand 0.45m toward the physical bank rail (still cliff-guarded by NavigateToward)

@@ -9,6 +9,25 @@ namespace OC2StateBridge
     /// </summary>
     public static partial class StateExtractor
     {
+        private static readonly System.Collections.Generic.Dictionary<int, string> _cookStationTypeNames =
+            new System.Collections.Generic.Dictionary<int, string>(16);
+        private static readonly System.Collections.Generic.Dictionary<int, string> _cookProgNames =
+            new System.Collections.Generic.Dictionary<int, string>(8);
+        private static readonly System.Collections.Generic.Dictionary<int, string> _mixProgNames =
+            new System.Collections.Generic.Dictionary<int, string>(8);
+
+        private static string GetCachedEnumName<TEnum>(System.Collections.Generic.Dictionary<int, string> cache, TEnum val)
+        {
+            int k = Convert.ToInt32(val);
+            string s;
+            if (!cache.TryGetValue(k, out s))
+            {
+                s = val.ToString();
+                cache[k] = s;
+            }
+            return s;
+        }
+
         private static void WriteUtensilCookMixFields(JsonWriter w, ServerCookingHandler sch, ServerMixingHandler smh)
         {
             if (sch != null)
@@ -18,7 +37,7 @@ namespace OC2StateBridge
                 try { ct = sch.AccessCookingTime; } catch { }
                 w.Key("cook_progress"); w.Value(cp);
                 w.Key("cook_time"); w.Value(ct);
-                w.Key("cook_station_type"); w.Value(sch.GetRequiredStationType().ToString());
+                w.Key("cook_station_type"); w.Value(GetCachedEnumName(_cookStationTypeNames, sch.GetRequiredStationType()));
                 try { w.Key("cook_step"); w.Value(sch.AccessCookingType != null ? sch.AccessCookingType.name : null); } catch { }
                 w.Key("is_cooked"); w.Value(sch.IsCooked());
                 w.Key("is_burning"); w.Value(sch.IsBurning());
@@ -56,7 +75,7 @@ namespace OC2StateBridge
             }
             if (needItemRescan)
             {
-                _nextItemScan = Time.realtimeSinceStartup + 0.3f;
+                _nextItemScan = Time.realtimeSinceStartup + 1.5f;
                 try { _items = UnityEngine.Object.FindObjectsOfType<PhysicalAttachment>(); }
                 catch { _items = new PhysicalAttachment[0]; }
                 _knownItemIds.Clear();
@@ -341,13 +360,13 @@ namespace OC2StateBridge
             if (ccan != null)
             {
                 w.Key("cooking_step"); w.Value(ccan.m_cookingStep != null ? ccan.m_cookingStep.name : null);
-                w.Key("progress"); w.Value(ccan.m_progress.ToString());
+                w.Key("progress"); w.Value(GetCachedEnumName(_cookProgNames, ccan.m_progress));
             }
             MixedCompositeAssembledNode mcan = node as MixedCompositeAssembledNode;
             if (mcan != null)
             {
                 w.Key("cooking_step"); w.Value("Mixer");
-                w.Key("progress"); w.Value(mcan.m_progress.ToString());
+                w.Key("progress"); w.Value(GetCachedEnumName(_mixProgNames, mcan.m_progress));
             }
             w.Key("children");
             w.BeginArray();

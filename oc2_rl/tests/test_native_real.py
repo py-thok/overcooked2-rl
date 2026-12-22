@@ -1712,8 +1712,8 @@ def test_hung_loading_screen_fast_fails_and_forces_port_rotation(monkeypatch):
     monkeypatch.setattr(ne.time, "sleep", _fake_sleep)
     with pytest.raises(RuntimeError, match="Hung on Loading screen"):
         env._load_or_reset_scene("s_wizard_3_1", timeout=22.0)
-    # Must fail around 11.8s (1.00s initial + 10.8s Loading), well before the 22s full timeout!
-    assert 11.0 < (fake_t[0] - 100.0) < 13.5
+    # Must fail around ~10.95s (0.25s initial + 10.6s Loading), well before the 22s full timeout!
+    assert 10.5 < (fake_t[0] - 100.0) < 13.5
 
 
 def test_unresponsive_bridge_fast_fails_before_full_timeout(monkeypatch):
@@ -2132,10 +2132,15 @@ def test_v412_portal_lift_held_masks_and_bridge_invariants():
     assert 'st.Kind == "switch_portal" && st.Portal == null && !st.IsLift' in masks_cs, \
         "ComputeStationMasks must NEVER skip portals or vertical lifts when held != null!"
     step_cs = (repo_root / "mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.StepChef.cs").read_text(encoding="utf-8")
-    assert step_cs.count("TryEscapeSinkingFloor(") >= 3, \
-        "StepChef must invoke TryEscapeSinkingFloor in RAW_MOVE, OP_THROW_AT, and close-range servo!"
-    assert step_cs.count("ComputeTravelatorCompensatedMove(") >= 2, \
-        "StepChef must compensate travelator velocity in both OP_RAW_MOVE and close-range servo!"
+    cliff_cs = (repo_root / "mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.CliffGuard.cs").read_text(encoding="utf-8")
+    assert "SkillExecutor.ComputeRawMoveOkMask(" in masks_cs, \
+        "ComputeRawMoveOk must delegate to unified SkillExecutor.ComputeRawMoveOkMask!"
+    assert step_cs.count("ChooseSafeMove(") >= 5, \
+        "StepChef must route RAW_MOVE, lift, platform, portal, and close-range servo through unified ChooseSafeMove!"
+    assert "TryFindSinkingEscapeDir(" in step_cs and "TryFindSinkingEscapeDir(" in cliff_cs, \
+        "Both OP_THROW_AT and unified ChooseSafeMove must invoke BFS TryFindSinkingEscapeDir!"
+    assert "TryCompensateTravelator(" in cliff_cs and "ChooseSafeMove(" in cliff_cs, \
+        "ChooseSafeMove must apply unified unit-circle TryCompensateTravelator!"
 
 
 

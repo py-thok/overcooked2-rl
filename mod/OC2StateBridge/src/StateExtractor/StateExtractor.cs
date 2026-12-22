@@ -31,8 +31,7 @@ namespace OC2StateBridge
             w.BeginObject();
             string curScene = SceneManager.GetActiveScene().name;
             w.Key("scene"); w.Value(curScene);
-            bool isTransitionScene = string.IsNullOrEmpty(curScene)
-                || curScene == "Loading" || curScene == "Boot" || curScene == "Ident" || curScene == "StartScreen";
+            bool isTransitionScene = EnvControl.IsSceneLoading();
             ServerKitchenFlowControllerBase flow = null;
             bool roundActive = false;
             bool flowExists = false;
@@ -122,6 +121,17 @@ namespace OC2StateBridge
         /// </summary>
         public static string CollectStepV4(string skillMetaJson)
         {
+            StringBuilder sb = CollectStepV4Builder(skillMetaJson, null);
+            return sb.ToString();
+        }
+
+        public static StringBuilder CollectStepV4Builder(StringBuilder skillMetaSb)
+        {
+            return CollectStepV4Builder(null, skillMetaSb);
+        }
+
+        private static StringBuilder CollectStepV4Builder(string skillMetaJson, StringBuilder skillMetaSb)
+        {
             float t0 = Time.realtimeSinceStartup;
             string curScene = SceneManager.GetActiveScene().name;
             bool sceneChanged = (curScene != _cachedScene) || (_players == null || _players.Length < 2);
@@ -208,15 +218,19 @@ namespace OC2StateBridge
                 w.Key("ego_grids"); w.BeginArray(); w.EndArray();
             }
             LastEgoMs = (Time.realtimeSinceStartup - tE0) * 1000f;
-            if (!string.IsNullOrEmpty(skillMetaJson))
+            if (skillMetaSb != null && skillMetaSb.Length > 0)
+            {
+                _stateSb.Append(",\"skill_meta\":");
+                for (int mi = 0; mi < skillMetaSb.Length; mi++) _stateSb.Append(skillMetaSb[mi]);
+            }
+            else if (!string.IsNullOrEmpty(skillMetaJson))
             {
                 _stateSb.Append(",\"skill_meta\":").Append(skillMetaJson);
             }
 
             w.EndObject();
-            string res = _stateSb.ToString();
             LastCollectMs = (Time.realtimeSinceStartup - t0) * 1000f;
-            return res;
+            return _stateSb;
         }
 
         private static readonly int[] _egoDyBuf = new int[81];
@@ -548,7 +562,7 @@ namespace OC2StateBridge
         private static void WritePlayers(JsonWriter w, bool forceScan)
         {
             _heldIds.Clear();
-            if (forceScan || _players == null || _players.Length < 2 || Time.realtimeSinceStartup >= _nextPlayerScan)
+            if (forceScan || _players == null || _players.Length < 2 || _players[0] == null || _players[1] == null)
             {
                 _nextPlayerScan = Time.realtimeSinceStartup + 1.0f;
                 try { _players = GameObject.FindGameObjectsWithTag("Player"); }
@@ -558,7 +572,7 @@ namespace OC2StateBridge
                     return string.CompareOrdinal(a.name, b.name);
                 });
             }
-            if (forceScan || Time.realtimeSinceStartup >= _nextGridScan)
+            if (forceScan || _grid == null)
             {
                 _nextGridScan = Time.realtimeSinceStartup + 5f;
                 _grid = GridManager.GetActiveCount() > 0 ? GridManager.GetActive(0) : null;
@@ -596,11 +610,12 @@ namespace OC2StateBridge
                 Vector3 fwd = go.transform.forward;
                 w.Key("pos"); WriteVec3(w, pos);
                 w.Key("fwd"); WriteVec3(w, fwd);
-                Rigidbody rb = go.GetComponent<Rigidbody>();
+                CachedPlayerComps pcc = GetCachedPlayerComps(i, go);
+                Rigidbody rb = pcc.Rb;
                 w.Key("vel"); WriteVec3(w, rb != null ? rb.velocity : Vector3.zero);
                 w.Key("grid"); WriteGridIndex(w, pos);
 
-                PlayerControls pc = go.GetComponent<PlayerControls>();
+                PlayerControls pc = pcc.Pc;
                 int playerId = -1;
                 if (pc != null && pc.ControlScheme != null)
                     playerId = (int)pc.ControlScheme.Player;
@@ -610,19 +625,7 @@ namespace OC2StateBridge
                 //   world_dir = (signX * inputX, -signY * inputY)
                 // (PlayerControlsHelper.GetControlAxis). Expose the per-level
                 // inversion signs so clients can convert directions exactly.
-                int signX = 1, signY = 1;
-                if (pc != null)
-                {
-                    object mov = GetField(pc, "m_movement");
-                    if (mov != null)
-                    {
-                        object ix = GetField(mov, "XAxisAllignment");
-                        object iy = GetField(mov, "YAxisAllignment");
-                        if (ix != null && (int)ix != 0) signX = -1;
-                        if (iy != null && (int)iy != 0) signY = -1;
-                    }
-                }
-                w.Key("move_sign"); w.BeginArray(); w.Value(signX); w.Value(signY); w.EndArray();
+                w.Key("move_sign"); w.BeginArray(); w.Value(pcc.SignX); w.Value(pcc.SignY); w.EndArray();
 
                 // Echo current inputs (human in sniff mode, bot in drive mode)
                 w.Key("input");
@@ -668,18 +671,14 @@ namespace OC2StateBridge
 
                 w.Key("held");
                 GameObject held = null;
-                ServerPlayerAttachmentCarrier sac = go.GetComponent<ServerPlayerAttachmentCarrier>();
+                ServerPlayerAttachmentCarrier sac = pcc.Sac;
                 if (sac != null)
                 {
                     try { held = sac.InspectCarriedItem(); } catch { }
                 }
-                else
+                else if (pcc.Carrier != null)
                 {
-                    IPlayerCarrier carrier = (IPlayerCarrier)go.GetComponent(typeof(IPlayerCarrier));
-                    if (carrier != null)
-                    {
-                        try { held = carrier.InspectCarriedItem(PlayerAttachTarget.Default); } catch { }
-                    }
+                    try { held = pcc.Carrier.InspectCarriedItem(PlayerAttachTarget.Default); } catch { }
                 }
                 if (held == null) w.Null();
                 else
@@ -694,7 +693,7 @@ namespace OC2StateBridge
 
         private static void WriteSinks(JsonWriter w, bool forceScan)
         {
-            if (forceScan || Time.realtimeSinceStartup >= _nextSinkScan)
+            if (forceScan || _sinks == null)
             {
                 _nextSinkScan = Time.realtimeSinceStartup + 2f;
                 try { _sinks = UnityEngine.Object.FindObjectsOfType<ServerWashingStation>(); }

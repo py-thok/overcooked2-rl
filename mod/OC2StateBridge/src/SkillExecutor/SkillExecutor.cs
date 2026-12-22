@@ -41,6 +41,7 @@ namespace OC2StateBridge
             public bool EverWorked;
             public bool EarlyStopTrigger;
             public bool PathReachedGoal;
+            public bool AimingThrow;
             public string Status;      // "moving", "working", "done", "stalled", "invalid"
 
             // Piloting tracking (MovingPlatform2-5)
@@ -69,6 +70,8 @@ namespace OC2StateBridge
         private static float _wallStart = 0f;
         private static int _frames = 0;
         private static Action<string> _callback = null;
+        private static StateServer.SyncRequest _syncReq = null;
+        private static StateServer _syncServer = null;
         private static readonly StringBuilder _metaSb = new StringBuilder(256);
 
 
@@ -124,6 +127,8 @@ namespace OC2StateBridge
         {
             _active = false;
             _callback = null;
+            _syncReq = null;
+            _syncServer = null;
             _activeLiftTid[0] = 0;
             _activeLiftTid[1] = 0;
             _activeLiftOriginY[0] = 0f;
@@ -140,6 +145,29 @@ namespace OC2StateBridge
             Action<string> onComplete,
             ManualLogSource log)
         {
+            StartSkillStepInternal(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, onComplete, null, null, log);
+        }
+
+        public static void StartSkillStepBuilder(
+            int op0, int tid0, float dx0, float dz0,
+            int op1, int tid1, float dx1, float dz1,
+            float maxDt,
+            StateServer.SyncRequest req,
+            StateServer server,
+            ManualLogSource log)
+        {
+            StartSkillStepInternal(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, null, req, server, log);
+        }
+
+        private static void StartSkillStepInternal(
+            int op0, int tid0, float dx0, float dz0,
+            int op1, int tid1, float dx1, float dz1,
+            float maxDt,
+            Action<string> onComplete,
+            StateServer.SyncRequest syncReq,
+            StateServer syncServer,
+            ManualLogSource log)
+        {
             InputInjector.EnsureHooked(log, false);
             GameObject[] players = StateExtractor.GetPlayersCached(false);
             if (players == null || players.Length < 2)
@@ -151,6 +179,8 @@ namespace OC2StateBridge
             _frames = 0;
             _wallStart = Time.realtimeSinceStartup;
             _callback = onComplete;
+            _syncReq = syncReq;
+            _syncServer = syncServer;
 
             InitTask(0, op0, tid0, dx0, dz0, players);
             InitTask(1, op1, tid1, dx1, dz1, players);
@@ -178,6 +208,13 @@ namespace OC2StateBridge
         private static void InitTask(int idx, int op, int tid, float dx, float dz, GameObject[] players)
         {
             ChefTask t = _tasks[idx];
+            bool continuing = (op == t.Op && tid == t.TargetId &&
+                               op != OP_WAIT && op != OP_RAW_MOVE && tid != 0 &&
+                               (t.Status == "moving" || t.Status == "working"));
+            float prevElapsed = t.Elapsed;
+            GameObject pgo = (players != null && idx < players.Length) ? players[idx] : null;
+            Vector3 curPos = pgo != null ? pgo.transform.position : Vector3.zero;
+
             t.Op = op;
             t.TargetId = tid;
             t.RawDx = dx;
@@ -185,17 +222,34 @@ namespace OC2StateBridge
             t.TargetObj = (tid != 0) ? StateExtractor.TryGetObjectById(tid) : null;
             t.Phase = 0;
             t.SettleFrames = 0;
+            t.AimingThrow = false;
             t.Elapsed = 0f;
-            t.StallTimer = 0f;
-            t.EverWorked = false;
             t.EarlyStopTrigger = false;
             t.Status = (op == OP_WAIT) ? "done" : "moving";
-            t.WaypointCount = 0;
-            t.WaypointIdx = 0;
-            t.NextPlanTime = 0f;
+            if (!continuing)
+            {
+                t.StallTimer = 0f;
+                t.StallRefPos = curPos;
+                t.EverWorked = false;
+                t.PathReachedGoal = false;
+                t.WaypointCount = 0;
+                t.WaypointIdx = 0;
+                t.NextPlanTime = 0f;
+            }
+            else
+            {
+                if (op != OP_WORK) t.EverWorked = false;
+                Vector3 sd = curPos - t.StallRefPos;
+                sd.y = 0f;
+                if (sd.magnitude >= 0.14f)
+                {
+                    t.StallRefPos = curPos;
+                    t.StallTimer = 0f;
+                }
+                t.NextPlanTime = t.WaypointCount > 0 ? Mathf.Max(0f, t.NextPlanTime - prevElapsed) : 0f;
+            }
 
-            GameObject pgo = (players != null && idx < players.Length) ? players[idx] : null;
-            t.StartPos = pgo != null ? pgo.transform.position : Vector3.zero;
+            t.StartPos = curPos;
             if (op == OP_INTERACT && StateExtractor.IsLiftId(tid))
             {
                 if (_activeLiftTid[idx] != tid)
@@ -210,8 +264,6 @@ namespace OC2StateBridge
             }
             t.PrevPos = t.StartPos;
             t.WorldVelXZ = Vector3.zero;
-            t.StallRefPos = t.StartPos;
-            t.PathReachedGoal = false;
             t.InitHeldId = GetHeldId(pgo);
             t.InitWorkProg = ReadTargetWorkProgress(t.TargetObj);
             t.InitSinkDirty = ReadTargetSinkDirty(t.TargetObj);
@@ -237,24 +289,16 @@ namespace OC2StateBridge
 
             if ((op == OP_INTERACT || op == OP_WORK || op == OP_THROW_AT) && (t.TargetObj == null || !t.TargetObj.activeInHierarchy))
             {
-                t.Status = "invalid";
+                // Mid-WORK item destruction means chopping finished between snapshot and next macro step.
+                t.Status = (op == OP_WORK && t.EverWorked) ? "done" : "invalid";
                 t.Phase = 3;
                 t.EarlyStopTrigger = true;
             }
-            if (op == OP_THROW_AT && pgo != null)
+            if (op == OP_THROW_AT && pgo != null && !StateExtractor.CanObjectBeThrown(GetHeldObj(pgo)))
             {
-                GameObject held = GetHeldObj(pgo);
-                ServerThrowableItem sti = held != null ? held.GetComponent<ServerThrowableItem>() : null;
-                bool canThrowNow = (held != null) && (
-                    (sti != null && sti.CanHandleThrow(null, Vector2.up)) ||
-                    (sti == null && held.GetComponent<ThrowableItem>() != null)
-                );
-                if (!canThrowNow)
-                {
-                    t.Status = "invalid";
-                    t.Phase = 3;
-                    t.EarlyStopTrigger = true;
-                }
+                t.Status = "invalid";
+                t.Phase = 3;
+                t.EarlyStopTrigger = true;
             }
             // A falling / respawning chef is a passive WAIT: it must never cut the teammate's macro step short.
             if (StateExtractor.IsChefIncapacitated(pgo))
@@ -279,7 +323,8 @@ namespace OC2StateBridge
             bool wallTimeout = (Time.realtimeSinceStartup - _wallStart) > 6.0f;
 
             GameObject[] players = StateExtractor.GetPlayersCached(false);
-            bool anySettling = (_tasks[0].Phase == 1 || _tasks[0].Phase == 2 || _tasks[1].Phase == 1 || _tasks[1].Phase == 2);
+            bool anySettling = (_tasks[0].Phase == 1 || _tasks[0].Phase == 2 || _tasks[0].AimingThrow ||
+                                _tasks[1].Phase == 1 || _tasks[1].Phase == 2 || _tasks[1].AimingThrow);
             float effectiveMaxDt = anySettling ? (_maxDt + 0.35f) : _maxDt;
             if (roundActive && !wallTimeout && _elapsed < effectiveMaxDt - 0.005f)
             {
@@ -293,7 +338,8 @@ namespace OC2StateBridge
             // Never truncate a just-fired PICKUP/USE/THROW mid-settle (Phase 1 or 2) due to `_maxDt` or the
             // teammate's EarlyStopTrigger: finishing the 2 settle micro-frames (~0.08s) guarantees `status="done"`
             // and eliminates commitment-driven interaction undo (e.g. placing a bowl into an Oven then immediately removing it).
-            anySettling = (_tasks[0].Phase == 1 || _tasks[0].Phase == 2 || _tasks[1].Phase == 1 || _tasks[1].Phase == 2);
+            anySettling = (_tasks[0].Phase == 1 || _tasks[0].Phase == 2 || _tasks[0].AimingThrow ||
+                           _tasks[1].Phase == 1 || _tasks[1].Phase == 2 || _tasks[1].AimingThrow);
             effectiveMaxDt = anySettling ? (_maxDt + 0.35f) : _maxDt;
             bool triggerStop = !roundActive || wallTimeout || (_elapsed >= effectiveMaxDt - 0.005f)
                                || (!anySettling && (_tasks[0].EarlyStopTrigger || _tasks[1].EarlyStopTrigger));
@@ -312,15 +358,7 @@ namespace OC2StateBridge
                 }
                 else if (ti.Op == OP_RAW_MOVE && ti.Status == "moving")
                 {
-                    if (ti.IsPilotingTask && ti.PilotedPlatObj != null)
-                    {
-                        bool movedPlat = HasPilotedPlatformMoved(ti, 0.12f, 2.5f);
-                        ti.Status = movedPlat ? "done" : "stalled";
-                    }
-                    else
-                    {
-                        ti.Status = "done";
-                    }
+                    ti.Status = "done";
                     ti.Phase = 3;
                 }
             }
@@ -360,8 +398,18 @@ namespace OC2StateBridge
             mw.EndObject();
 
             Action<string> cb = _callback;
+            StateServer.SyncRequest sreq = _syncReq;
+            StateServer ssrv = _syncServer;
             _callback = null;
-            if (cb != null)
+            _syncReq = null;
+            _syncServer = null;
+            if (sreq != null && ssrv != null)
+            {
+                StringBuilder sb = StateExtractor.CollectStepV4Builder(_metaSb);
+                EnvControl.LastStepMs = (Time.realtimeSinceStartup - _wallStart) * 1000f;
+                ssrv.CompleteStateFromBuilder(sreq, sb);
+            }
+            else if (cb != null)
             {
                 string json = StateExtractor.CollectStepV4(_metaSb.ToString());
                 EnvControl.LastStepMs = (Time.realtimeSinceStartup - _wallStart) * 1000f;
