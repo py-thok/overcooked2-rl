@@ -47,8 +47,6 @@ namespace OC2StateBridge
         private static string _lastHookedScene = "";
         private static bool _driveMode = false;
 
-        public static bool DriveMode { get { return _driveMode; } }
-
         public static void SetMode(bool drive, ManualLogSource log)
         {
             _driveMode = drive;
@@ -285,20 +283,6 @@ namespace OC2StateBridge
             }
         }
 
-        public static void ReleaseAllButtons(int player)
-        {
-            if (player < 0 || player >= _slots.Count) return;
-            SetButton(_slots[player], 0, false);
-            SetButton(_slots[player], 1, false);
-            SetButton(_slots[player], 2, false);
-        }
-
-        public static PlayerControls GetControls(int player)
-        {
-            if (player < 0 || player >= _slots.Count) return null;
-            return _slots[player].Controls;
-        }
-
         private static void SetButton(Slot slot, int which, bool down)
         {
             NetworkLogicalButton net = which == 0 ? slot.NetPickup : which == 1 ? slot.NetUse : slot.NetDash;
@@ -323,8 +307,6 @@ namespace OC2StateBridge
 
     public class PluginLogicalButton : ILogicalButton
     {
-        public static int s_justPressedCalls, s_justPressedTrue, s_isDownCalls, s_isDownTrue;
-
         private bool _down;
         private bool _justPressed;
         private bool _justReleased;
@@ -338,12 +320,10 @@ namespace OC2StateBridge
             else { _justReleased = true; }
         }
 
-        public bool IsDown() { s_isDownCalls++; if (_down) s_isDownTrue++; return _down; }
+        public bool IsDown() { return _down; }
 
         public bool JustPressed()
         {
-            s_justPressedCalls++;
-            if (_justPressed) s_justPressedTrue++;
             bool v = _justPressed;
             _justPressed = false;
             return v;

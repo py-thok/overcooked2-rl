@@ -10,8 +10,8 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `Plugin.cs` | BepInEx 入口、TCP 指令分发与独立后台死锁/空闲看门狗（主线程卡死 >45s 强制 `Environment.Exit(0)`） |
-| `StateServer.cs` | 回环 TCP 文本协议服务（`TCP_NODELAY`、零分配复用 `ManualResetEvent`） |
+| `Plugin.cs` | BepInEx 入口、TCP 指令分发与独立后台死锁/空闲看门狗（主线程卡死 >45s 强制 `HardExit(0)`，Linux 优先 libc `_exit`） |
+| `StateServer.cs` | 回环 TCP 文本协议服务（`TCP_NODELAY`、纯托管 `Monitor.Wait`/`PulseAll` 零 WaitHandle 泄漏） |
 | `EnvControl.cs` | 2P 本地合作初始化（`SETUP_2P`）、零冻结开场跳过（IntroSkip）、锁步推进与 headless 控制 |
 | `InputInjector.cs` | 替换 `PlayerControls.ControlScheme` 输入槽位，切关即刻重挂，自动适配相机轴反转与操盘坐标 |
 | `JsonParser.cs` / `JsonWriter.cs` | 零外部依赖轻量 JSON 编解码 |
@@ -26,7 +26,7 @@
 | `StateExtractor/StateExtractor.PhysicsProbes.cs` | 零 GC PhysX 掩码、危险触发区、碰撞体角色缓存、`ProbeCellFast`、`TrySnapToFloor`、`HasSafeFloorBeneath`（陡楼梯腾空守卫）、`0.52m` 精确窄缝 `IsPointOpenChasm` + 伽利略动态地板前瞻 `IsPointOpenChasmMoving`、障碍射线（含法线）与移动/下沉地板速度追踪 |
 | `StateExtractor/StateExtractor.Reachability.cs` | 逐厨师实时 PhysX 地面泛洪可达性（开启 `!IsGoalAcrossOpenChasm` 跨沟校验与 `FindWalkablePortalEntryCell` 实墙直通校验）、传送门路由、抛掷站位搜索、统一居中裕度 + 传送带感知全局 Dijkstra `TryPlanReachPath` 与单调高水位 `ever_reach_core` |
 | `StateExtractor/StateExtractor.ActionMasks.cs` | 服务端权威合法性掩码（优先直查 `ServerInteractable` / `ServerAttachStation` / `ServerPlayerAttachmentCarrier` / `IHandlePickup` / `IHandlePlacement` / `IHandleCatch`）、传送门实墙可达单一真源 `IsPlayerPortalReachableFor`、幽灵/堆内子盘过滤、接入 `m_bRespawning / IsRespawning` 与 `HasSafeFloorBeneath` 的瞬移/坠落失能判定 |
-| `StateExtractor/StateExtractor.Legacy.cs` | 历史全量快照（`Collect` / `CollectStep`）与静态站点/关卡配方/可行走性导出（`CollectStations` / `CollectLevelInfo`），与 V4 热路径彻底隔离 |
+| `StateExtractor/StateExtractor.Legacy.cs` | 历史全量快照（`Collect` / `CollectStep`）、静态站点/可行走性导出（`CollectStations` / `CollectLevelInfo`）及 `WriteOrderDefNode`/`WriteCookers`/`WriteMixers`；注：V4 的 `GET_LEVELINFO_FRESH` 仍复用其中的 `CollectLevelInfo` + `WriteOrderDefNode` |
 | `StateExtractor/StateExtractor.Reflection.cs` | 缓存反射字段/属性访问器（`GetField` / `GetProp`）与名称/标量转换工具 |
 
 ### 3. 技能执行器（`src/SkillExecutor/`，`public static partial class SkillExecutor`）
@@ -45,7 +45,6 @@
 - `LOADLEVEL <scene>` / `RESET` → `OK`
 - `GET_STATUS` → 零 PhysX 轻量状态 JSON（切关轮询专用，规避卸载期段错误）
 - `GET_LEVELINFO_FRESH` → 关卡配方树与基础信息 JSON
-- `GET_V4` → 全量动态实体 + 平台 + 9×9 Ego 地形快照
 - `STEP_SKILL_2P <op0> <tid0> <dx0> <dz0> <op1> <tid1> <dx1> <dz1> <max_dt>` → 单次 RTT 双厨并发技能推进并返回 `v4` 快照
 - `QUIT` → 优雅退出当前实例
 

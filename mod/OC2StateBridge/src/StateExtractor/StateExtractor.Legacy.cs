@@ -12,11 +12,6 @@ namespace OC2StateBridge
     /// </summary>
     public static partial class StateExtractor
     {
-        public static string Collect()
-        {
-            return Collect(false, false);
-        }
-
         public static string Collect(bool forceScan)
         {
             return Collect(forceScan, true);
@@ -50,7 +45,7 @@ namespace OC2StateBridge
             WriteSinks(w, sceneChanged);
             WriteItems(w, true);
             WriteOrders(w, flow);
-            WriteFires(w, sceneChanged);
+            WriteFires(w);
 
             w.EndObject();
             string res = _stateSb.ToString();
@@ -85,7 +80,7 @@ namespace OC2StateBridge
             WriteSinks(w, forceScan);
             WriteItems(w, forceScan);
             WriteOrders(w, flow);
-            WriteFires(w, forceScan);
+            WriteFires(w);
 
             w.EndObject();
 

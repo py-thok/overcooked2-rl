@@ -123,7 +123,6 @@ namespace OC2StateBridge
             public bool IsCookPrep;
             public bool HasContents;
             public ServerThrowableItem ThrowableItem;
-            public Plate Plate;
             public ServerPlate ServerPlate;
             public CleanPlateStack CleanStack;
             public DirtyPlateStack DirtyStack;
@@ -304,7 +303,7 @@ namespace OC2StateBridge
             if (_itemCompCache.TryGetValue(iid, out ci)) return ci;
             ci = new CachedItemComps();
             ci.CleanName = CleanName(go.name);
-            ci.Plate = go.GetComponent<Plate>();
+            Plate plate = go.GetComponent<Plate>();
             ci.ServerPlate = go.GetComponent<ServerPlate>();
             ci.CleanStack = go.GetComponent<CleanPlateStack>();
             ci.DirtyStack = go.GetComponent<DirtyPlateStack>();
@@ -313,10 +312,10 @@ namespace OC2StateBridge
             ci.IsCookPrep = go.GetComponent<CookablePreparationContainer>() != null;
             bool hasCookCont = go.GetComponent<CookableContainer>() != null;
             bool hasMixCont = go.GetComponent<MixableContainer>() != null;
-            ci.HasContents = (ci.Plate != null || hasCookCont || hasMixCont || ci.IsPrep);
+            ci.HasContents = (plate != null || hasCookCont || hasMixCont || ci.IsPrep);
             if (ci.DirtyStack != null) ci.Kind = "dirty_plate_stack";
             else if (ci.CleanStack != null) ci.Kind = "clean_plate_stack";
-            else if (ci.Plate != null) ci.Kind = "plate";
+            else if (plate != null) ci.Kind = "plate";
             else if (hasCookCont || hasMixCont) ci.Kind = "utensil";
             else if (go.GetComponent<CarryableItem>() != null) ci.Kind = "carryable";
             else ci.Kind = "object";

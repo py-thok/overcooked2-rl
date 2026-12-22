@@ -238,7 +238,6 @@ namespace OC2StateBridge
                 // Pure-physics automatic vertical elevator ride: walk onto the lift slab center and hold steady
                 // until carried to the other elevation (>=0.85m vertical travel AND lift has settled, |vy| < 0.25 m/s).
                 Vector3 liftPos = StateExtractor.GetLiftSurfacePosById(t.TargetId, t.TargetObj);
-                t.TargetFallbackPos = liftPos;
                 float vyLift = (t.Elapsed > 0.05f && dt > 1e-4f) ? Mathf.Abs(pPos.y - t.PrevPos.y) / dt : 99f;
                 t.PrevPos = pPos;
                 Vector3 toLift = liftPos - pPos;
@@ -292,7 +291,6 @@ namespace OC2StateBridge
                 int curPlatGid; Vector2 curPlatVel;
                 StateExtractor.GetChefFloorMotion(pgo, out curPlatGid, out curPlatVel);
                 Vector3 boardPos = StateExtractor.GetPilotPlatformBoardPos(t.TargetId, pPos, t.TargetObj);
-                t.TargetFallbackPos = boardPos;
                 Vector3 toPlat = boardPos - pPos;
                 toPlat.y = 0f;
                 float dPlat = toPlat.magnitude;
@@ -345,7 +343,6 @@ namespace OC2StateBridge
             Vector3 tgtPos = (tpComp != null && tpComp.m_teleportPoint != null)
                 ? tpComp.m_teleportPoint.position
                 : t.TargetObj.transform.position;
-            t.TargetFallbackPos = tgtPos;
             Vector3 toTgt = tgtPos - pPos;
             toTgt.y = 0f;
             float distXZ = toTgt.magnitude;

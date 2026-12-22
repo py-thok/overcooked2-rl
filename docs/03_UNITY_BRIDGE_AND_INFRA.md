@@ -97,7 +97,7 @@
 
 ## 3. 异步双卡系统配置与资源画像
 
-当前全战役 72 路高吞吐生产配置（`oc2_rl/configs/a100_native_v4_all43.yaml`：`18 OS 分片 × 4 独立 Unity 线程`，`T = 96`，`B_TRAJ = 64`，`n_slots = 160`，`max_skill_dt = 1.8s`，`max_rss_mb = 1600`）：
+当前全战役 72 路高吞吐生产配置（`oc2_rl/configs/a100_native_v414_all43.yaml`：`18 OS 分片 × 4 独立 Unity 线程`，`T = 96`，`B_TRAJ = 64`，`n_slots = 160`，`max_skill_dt = 1.8s`，`max_rss_mb = 1750`）：
 
 | 维度 | 当前 72 路标准规格 / 稳态区间 |
 | :--- | :--- |
@@ -126,7 +126,7 @@ python -m pytest oc2_rl/tests -q
 
 # 4. 本地有窗可视化评测 / 录屏（720p 窗口，不启用 headless）
 python -m oc2_rl.real_native.eval_native_real `
-  --ckpt checkpoints/best.pt `
+  --ckpt runs/<run_dir>/best.pt `
   --game-dir "C:\Path\To\Overcooked! 2" `
   --scenes s_sushi_1_4 `
   --windowed --skill-timescale 1.0 --max-steps 2500
@@ -135,16 +135,16 @@ python -m oc2_rl.real_native.eval_native_real `
 ### 4.2 A100 训练与运维（Linux）
 
 ```bash
-# 1. 启动训练（按需选择 1_4_proof / mvp / all43 配置）
+# 1. 启动训练（按需选择 verify4 / all43 配置）
 cd ~/overcooked-agent
 nohup setsid .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/a100_native_v4_1_4_proof.yaml \
-  > logs/native_v43_1_4_proof.log 2>&1 < /dev/null &
+  --config oc2_rl/configs/a100_v414_verify4.yaml \
+  > logs/v414_verify4.log 2>&1 < /dev/null &
 
-# 2. 断点续训（v4.4：all43 配置的 reset_unlocked_on_resume=true 会把 v4.3 检查点重新锁回 Tier 0）
+# 2. 断点续训（all43_cont40m 已配置 resume_ckpt 与 reset_unlocked_on_resume=false）
 nohup setsid .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/a100_native_v4_all43.yaml \
-  --resume runs/<run_dir>/final.pt > logs/native_v44_all43.log 2>&1 < /dev/null &
+  --config oc2_rl/configs/a100_native_v414_all43_cont40m.yaml \
+  > logs/native_v414_all43_cont40m.log 2>&1 < /dev/null &
 
 # 3. 真机确定性无头评测
 .venv_a100/bin/python -u -m oc2_rl.real_native.eval_native_real \

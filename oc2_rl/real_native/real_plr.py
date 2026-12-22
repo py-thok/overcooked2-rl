@@ -80,7 +80,6 @@ class RealCampaignPLR:
         self.deliv_ema: Dict[str, float] = {s: 0.0 for s in self.all_scenes}
         self.succ_ema: Dict[str, float] = {s: 0.0 for s in self.all_scenes}
         self.deliv_visits: Dict[str, int] = {s: 0 for s in self.all_scenes}
-        self.lp_ema: Dict[str, float] = {s: 1.0 for s in self.all_scenes}
         self.visits: Dict[str, int] = {s: 0 for s in self.all_scenes}
         self.last_visit: Dict[str, int] = {s: 0 for s in self.all_scenes}
         self.total_episodes = 0
@@ -131,11 +130,6 @@ class RealCampaignPLR:
         deliv_prog = conf * min(max(self.succ_ema[scene], 0.0), 1.0)
         eff_prog = min(prog, deliv_prog)
         return float(ent_start + (ent_end - ent_start) * eff_prog)
-
-    def record_learning_potential(self, scene: str, lp: float) -> None:
-        if scene in self.lp_ema and math.isfinite(lp):
-            val = max(0.05, min(float(lp), 10.0))
-            self.lp_ema[scene] = 0.80 * self.lp_ema[scene] + 0.20 * val
 
     def record_episode(self, scene: str, score: float, deliveries: Optional[float] = None, steps: Optional[int] = None) -> None:
         if scene not in self.ema_score:
@@ -252,7 +246,6 @@ class RealCampaignPLR:
             "succ_ema": dict(self.succ_ema),
             "deliv_visits": dict(self.deliv_visits),
             "steps_ema": dict(self.steps_ema),
-            "lp_ema": dict(self.lp_ema),
             "visits": dict(self.visits),
             "last_visit": dict(self.last_visit),
             "total_episodes": self.total_episodes,
@@ -268,7 +261,6 @@ class RealCampaignPLR:
             ("deliv_ema", self.deliv_ema, float),
             ("succ_ema", self.succ_ema, float),
             ("deliv_visits", self.deliv_visits, int),
-            ("lp_ema", self.lp_ema, float),
             ("visits", self.visits, int),
             ("last_visit", self.last_visit, int),
         ):

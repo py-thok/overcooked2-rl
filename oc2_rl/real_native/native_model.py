@@ -30,7 +30,6 @@ from oc2_rl.real_native.native_obs import (
     NUM_ENTITY_SKILLS,
     NUM_ESCAPE_ACTIONS,
     V414_SLOT_CHOP_OFF,
-    V414_SLOT_OFFSET,
     V414_SLOT_QTY_OFF,
     V414_SLOT_STG1_OFF,
     V414_SLOT_STG2_OFF,
@@ -376,7 +375,6 @@ class NativeV4PointerActor(nn.Module):
         self.hidden_dim = hidden_dim
         self.logit_softcap = float(logit_softcap)
         self.sk_equivariant = bool(sk_equivariant)
-        self.d_ent_in = D_ENT_V414 if self.sk_equivariant else D_ENT
 
         self.cnn = EgoTerrainResNet(EGO_GRID_C, out_dim=d_model)
         self.ent_proj = nn.Sequential(
@@ -531,7 +529,6 @@ class NativeV4IndependentDualCritic(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.sk_equivariant = bool(sk_equivariant)
-        self.d_ent_in = D_ENT_V414 if self.sk_equivariant else D_ENT
         self.cnn = EgoTerrainResNet(EGO_GRID_C, out_dim=d_model // 2)
         self.ent_proj = nn.Sequential(
             nn.Linear(D_ENT, d_model),
@@ -618,7 +615,6 @@ class NativeRealMAPPOAgent(nn.Module):
     ):
         super().__init__()
         self.sk_equivariant = bool(sk_equivariant)
-        self.d_ent_in = D_ENT_V414 if self.sk_equivariant else D_ENT
         self.actor = NativeV4PointerActor(
             d_model=d_model, n_heads=n_heads, n_layers=actor_layers, hidden_dim=hidden_dim,
             logit_softcap=logit_softcap, sk_equivariant=self.sk_equivariant,

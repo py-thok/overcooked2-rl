@@ -171,12 +171,6 @@ class BridgeClient:
             msg["dash"] = bool(dash)
         return self._cmd("ACTION " + json.dumps(msg)) == "OK"
 
-    def interact(self, player: int = 0) -> bool:
-        return self._cmd(f"INTERACT {int(player)}") == "OK"
-
-    def throw_item(self, player: int = 0) -> bool:
-        return self._cmd(f"THROW {int(player)}") == "OK"
-
     def engage(self) -> bool:
         return self._cmd("ENGAGE") == "OK"
 
@@ -188,14 +182,3 @@ class BridgeClient:
 
     def set_player_pos(self, player: int, x: float, y: float, z: float) -> bool:
         return self._cmd(f"SETPOS {int(player)} {float(x)} {float(y)} {float(z)}") == "OK"
-
-    def wait_in_round(self, want: bool = True, timeout: float = 60.0, poll: float = 0.5) -> bool:
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            try:
-                if bool(self.get_state().get("in_round")) == want:
-                    return True
-            except (OSError, json.JSONDecodeError, ConnectionError):
-                time.sleep(poll)
-            time.sleep(poll)
-        return False

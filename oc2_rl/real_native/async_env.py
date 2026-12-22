@@ -187,8 +187,6 @@ def async_traj_shm_layout(
         ("resets", (n_slots, T), np.float32),
         ("actions", (n_slots, T, 2), np.int64),
         ("logp", (n_slots, T, 2), np.float32),
-        ("v_ext", (n_slots, T), np.float32),
-        ("v_int", (n_slots, T), np.float32),
         ("r_ext", (n_slots, T), np.float32),
         ("terminated", (n_slots, T), np.bool_),
         ("truncated", (n_slots, T), np.bool_),
@@ -309,19 +307,14 @@ def _async_shard_main(
     env_rss_mb: List[float] = [0.0] * local_n
 
     def _reader_loop() -> None:
-        """Demultiplexes parent messages (ACT, NEXT_SLOT, SCENE_PROBS, STOP) to individual env threads."""
+        """Demultiplexes parent messages (ACT_BATCH, SLOT, PROBS, STOP) to individual env threads."""
         try:
             while not stop_evt.is_set():
                 if not conn.poll(0.05):
                     continue
                 msg = conn.recv()
                 tag = msg[0]
-                if tag == "ACT":
-                    # ("ACT", loc_i, a0, a1, pol_ver)
-                    _, li, a0, a1, pv = msg
-                    infer_results[li] = (int(a0), int(a1), int(pv))
-                    infer_events[li].set()
-                elif tag == "ACT_BATCH":
+                if tag == "ACT_BATCH":
                     # ("ACT_BATCH", [(li, a0, a1, pv), ...])
                     for li, a0, a1, pv in msg[1]:
                         infer_results[li] = (int(a0), int(a1), int(pv))
@@ -419,7 +412,6 @@ def _async_shard_main(
             views["trunc_count"][cur_slot] = 0
             ep_records: List[Tuple[str, float, int]] = []
             min_pol_ver = 1 << 30
-            max_pol_ver = -1
             chunk_scene_counts: Dict[str, int] = {}
             chunk_stalled = 0
             chunk_moving = 0
@@ -448,8 +440,6 @@ def _async_shard_main(
                 a0, a1, pol_ver = res
                 if pol_ver < min_pol_ver:
                     min_pol_ver = pol_ver
-                if pol_ver > max_pol_ver:
-                    max_pol_ver = pol_ver
 
                 # Step this Unity instance COMPLETELY INDEPENDENTLY of all other 31 envs!
                 try:
@@ -553,7 +543,6 @@ def _async_shard_main(
                         g_i,
                         cur_slot,
                         int(min_pol_ver),
-                        int(max_pol_ver),
                         ep_records,
                         float(sum(env_rss_mb)),
                         float(chunk_wall),
@@ -676,7 +665,6 @@ class AsyncNativeV4Pool:
         self._pending_slot_reqs: deque[Tuple[int, int]] = deque()
         self.ready_trajs: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self.booted_curiosities: Dict[int, np.ndarray] = {}
-        self._booted_event = threading.Event()
 
         # Inference state & weight sync lock
         self._infer_lock = threading.Lock()
@@ -1005,7 +993,6 @@ class AsyncNativeV4Pool:
                                     "env_id": int(g_i),
                                     "slot_id": int(slot_id),
                                     "min_pol_ver": int(min_pv),
-                                    "max_pol_ver": int(max_pv),
                                     "ep_records": ep_recs,
                                     "chunk_wall": float(chunk_wall),
                                     "scene": str(dom_scene),
@@ -1029,8 +1016,6 @@ class AsyncNativeV4Pool:
                         elif tag == "BOOTED":
                             _, _, g_i, cs0 = msg
                             self.booted_curiosities[int(g_i)] = cs0
-                            if len(self.booted_curiosities) >= self.num_envs:
-                                self._booted_event.set()
                         elif tag == "CLOSED":
                             if conn in active_conns:
                                 active_conns.remove(conn)

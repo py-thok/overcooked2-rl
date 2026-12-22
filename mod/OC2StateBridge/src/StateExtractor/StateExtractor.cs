@@ -187,17 +187,14 @@ namespace OC2StateBridge
             }
             w.Key("mate_thr"); w.BeginArray(); w.Value(mateThr0); w.Value(mateThr1); w.EndArray();
             w.Key("ever_reach_core"); w.BeginArray(); w.Value(_everReachCoreUnion.Count); w.Value(_everReachBothCount); w.EndArray();
-            w.Key("reach_dbg"); w.BeginArray(); w.Value(LastReachCells0); w.Value(LastReachCells1); w.Value(_reachAlias[1]); w.Value(Mathf.Round(LastReachMs * 100f) / 100f); w.EndArray();
-            WriteCookers(w, sceneChanged);
-            WriteMixers(w, sceneChanged);
             WriteSinks(w, sceneChanged);
             float tI0 = Time.realtimeSinceStartup;
             WriteItems(w, sceneChanged);
             LastItemsMs = (Time.realtimeSinceStartup - tI0) * 1000f;
             WriteOrders(w, flow);
-            WriteFires(w, sceneChanged);
+            WriteFires(w);
             float tS0 = Time.realtimeSinceStartup;
-            WriteLiveStationsV4(w, false, false);
+            WriteLiveStationsV4(w);
             LastStationsMs = (Time.realtimeSinceStartup - tS0) * 1000f;
             WritePlatformsV4(w);
             _reachValid = false;
@@ -350,14 +347,8 @@ namespace OC2StateBridge
             w.EndArray();
         }
 
-        private static void WriteLiveStationsV4(JsonWriter w, bool forceScan, bool allowRebuild = true)
+        private static void WriteLiveStationsV4(JsonWriter w)
         {
-            string curScene = SceneManager.GetActiveScene().name;
-            if (forceScan || (allowRebuild && (curScene != _v4StationScene || Time.realtimeSinceStartup >= _nextV4StationScan)))
-            {
-                RebuildV4StationsCache(curScene);
-            }
-
             _objById.Clear();
             if (_players != null)
             {
@@ -734,7 +725,7 @@ namespace OC2StateBridge
             w.EndArray();
         }
 
-        private static void WriteFires(JsonWriter w, bool forceScan)
+        private static void WriteFires(JsonWriter w)
         {
             w.Key("fires");
             w.BeginArray();

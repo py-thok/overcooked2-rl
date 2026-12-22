@@ -24,8 +24,7 @@ Python RL Engine (oc2_rl/)
       ├─ native_model.py                  Zero-Dropout dual-tower Actor/Critic (Ego ResNet + Entity Transformer + GRU)
       ├─ real_plr.py                      43-level learning-potential PLR curriculum
       ├─ train_native_real.py             Continuous-time Semi-MDP MAPPO trainer
-      ├─ eval_native_real.py              Deterministic real-game evaluator
-      └─ bench_linux_a100.py              A100 throughput benchmark
+      └─ eval_native_real.py              Deterministic real-game evaluator
 ```
 
 ## Documentation
@@ -51,7 +50,7 @@ python -m pytest oc2_rl/tests -q
 # 3. Train on Linux A100 (dual-GPU 32-env async 2P Co-op)
 cd ~/overcooked-agent
 .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/a100_native_v4_mvp.yaml
+  --config oc2_rl/configs/a100_v414_verify4.yaml
 
 # 4. Graceful stop (saves checkpoint cleanly)
 touch ~/overcooked-agent/runs/<run_dir>/STOP

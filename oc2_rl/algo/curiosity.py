@@ -15,36 +15,6 @@ from typing import List, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-
-
-class RunningMeanStd:
-    """Welford online running mean/variance tracker for RND input & reward normalization."""
-
-    def __init__(self, shape: Tuple[int, ...], eps: float = 1e-4):
-        self.mean = np.zeros(shape, dtype=np.float64)
-        self.var = np.ones(shape, dtype=np.float64)
-        self.count = float(eps)
-
-    def update(self, x: np.ndarray) -> None:
-        if x.size == 0:
-            return
-        batch_mean = np.mean(x, axis=0, dtype=np.float64)
-        batch_var = np.var(x, axis=0, dtype=np.float64)
-        batch_count = float(x.shape[0])
-        delta = batch_mean - self.mean
-        tot = self.count + batch_count
-        new_mean = self.mean + delta * (batch_count / tot)
-        m_a = self.var * self.count
-        m_b = batch_var * batch_count
-        m2 = m_a + m_b + np.square(delta) * (self.count * batch_count / tot)
-        self.mean = new_mean
-        self.var = m2 / tot
-        self.count = tot
-
-    @property
-    def std(self) -> np.ndarray:
-        return np.sqrt(np.maximum(self.var, 1e-8))
 
 
 class EpisodicNoveltyTracker:
@@ -82,12 +52,6 @@ class EpisodicNoveltyTracker:
         self._len[e] = 0
         self._ptr[e] = 0
         self._seen[e].clear()
-
-    def reset_all(self) -> None:
-        self._len.fill(0)
-        self._ptr.fill(0)
-        for s in self._seen:
-            s.clear()
 
     @staticmethod
     def _quant_key(z: np.ndarray) -> bytes:
@@ -233,18 +197,6 @@ class RNDModule(nn.Module):
         alpha = (1.0 + (raw_err - self.err_mean) / sig).clamp(1.0, float(self.max_modulator))
         return alpha.reshape(orig_shape)
 
-    @torch.no_grad()
-    def compute_intrinsic(self, z: torch.Tensor) -> torch.Tensor:
-        """Compute scale-invariant RND novelty score for batch (..., in_dim) -> (...) without mutating stats."""
-        orig_shape = z.shape[:-1]
-        zn = self._normalize_obs(z.reshape(-1, self.in_dim).float())
-        tgt = self.target(zn)
-        pred = self.predictor(zn)
-        raw_err = (pred - tgt).pow(2).mean(dim=-1)
-        rms = torch.sqrt(self.rew_var.clamp_min(self.min_rms * self.min_rms))
-        norm_err = (raw_err / rms).clamp(0.0, 5.0)
-        return norm_err.reshape(orig_shape)
-
     def update_predictor(self, z: torch.Tensor, update_proportion: float = 0.25) -> float:
         """Train RND predictor on a random subset of fresh states & update uncentered RMS scale (Burda et al. 2018)."""
         self.update_obs_stats(z)
@@ -386,11 +338,6 @@ class FactoredEpisodicNoveltyTracker:
     def reset_env(self, env_idx: int) -> None:
         self.reset_hwm_env(env_idx)
         self.reset_tracker_env(env_idx)
-
-    def reset_all(self) -> None:
-        for g, tr in enumerate(self.trackers):
-            tr.reset_all()
-            self._hwm[g].fill(0.0)
 
     def seed_hwm_one(self, env_idx: int, z: np.ndarray) -> None:
         e = int(env_idx)

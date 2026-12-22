@@ -24,7 +24,6 @@ namespace OC2StateBridge
             public float RawDx;
             public float RawDz;
             public GameObject TargetObj;
-            public Vector3 TargetFallbackPos;
 
             public int Phase;          // 0=nav, 1=fired/settle, 2=throw_aim, 3=done
             public int SettleFrames;
@@ -184,7 +183,6 @@ namespace OC2StateBridge
             t.RawDx = dx;
             t.RawDz = dz;
             t.TargetObj = (tid != 0) ? StateExtractor.TryGetObjectById(tid) : null;
-            t.TargetFallbackPos = t.TargetObj != null ? t.TargetObj.transform.position : Vector3.zero;
             t.Phase = 0;
             t.SettleFrames = 0;
             t.Elapsed = 0f;

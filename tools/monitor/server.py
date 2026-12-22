@@ -150,11 +150,6 @@ def load_stitched_metrics(latest_path):
     return ("\n".join(by_upd[u] for u in order) + "\n").encode("utf-8")
 
 
-def newest_log():
-    logs = glob.glob(os.path.join(LOG_DIR, "*.log"))
-    return max(logs, key=os.path.getmtime) if logs else None
-
-
 def stitched_audits(latest_metrics_path, max_audits=60, active_run_dir=None):
     """Merge [Scene Audit] blocks across all logs belonging to the current resume chain."""
     chain = metrics_chain(latest_metrics_path) if (latest_metrics_path and os.path.isfile(latest_metrics_path)) else []

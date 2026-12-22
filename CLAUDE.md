@@ -1,6 +1,6 @@
-# CLAUDE.md — Overcooked! 2 RL 项目运行与架构总览（v4.11 生产主线）
+# CLAUDE.md — Overcooked! 2 RL 项目运行与架构总览（v4.14 生产主线）
 
-> **最后更新**：2026-12-15（全仓为纯 v4 原生真机架构；Bridge C# Mod 已拆分为 18 个高内聚模块，完成全战役 0 分关与 `s_dynamic_stage_02` 纯几何闭环修复并 12/12 真机验收，见 [mod/README.md](./mod/README.md) 与 [docs/learn/03_zero_score_bridge_geometry_audit.md](./docs/learn/03_zero_score_bridge_geometry_audit.md)）
+> **最后更新**：2026-12-22（全仓为纯 v4 原生真机架构；Bridge C# Mod 为 18 个高内聚模块，已完成全战役 0 分关与 `s_dynamic_stage_02` 纯几何闭环修复，见 [mod/README.md](./mod/README.md) 与 [docs/learn/03_zero_score_bridge_geometry_audit.md](./docs/learn/03_zero_score_bridge_geometry_audit.md)）
 
 ---
 
@@ -34,8 +34,8 @@
 | :--- | :--- | :--- |
 | **C# 真机桥接 Mod** (`net35`) | `mod/OC2StateBridge/src/{Plugin,StateServer,EnvControl,InputInjector,JsonParser,JsonWriter}.cs`<br>`src/StateExtractor/*.cs`（8 模块）· `src/SkillExecutor/*.cs`（4 模块） | 后台心跳看门狗、2P 会话与零冻结 IntroSkip、零 PhysX `GET_STATUS`、服务端权威同步与实时 `stations/items(on_cooker)/platforms/ego_grid`、25Hz 统一悬崖/高速带保护纯几何技能执行 |
 | **v4 观测、环境与异步池** | `oc2_rl/bridge/client.py`<br>`oc2_rl/real_native/{native_obs,native_env,async_env}.py` | TCP 客户端、4 级裁剪去重观测与 48 维好奇心、动态端口池/RSS 换血/逐厨师承诺掩码、8 分片 32 路零屏障异步池 + `/tmp mmap` + `cuda:1` 推理服务 |
-| **双塔网络与训练引擎** | `oc2_rl/real_native/{native_model,train_native_real,real_plr,eval_native_real,bench_linux_a100}.py`<br>`oc2_rl/algo/curiosity.py` | 零 Dropout 独立双塔 Actor/Critic、连续时间 Semi-MDP GAE、分场景门控探索与均衡、真 PLR 43 关课程、真机确定性评测与压测 |
-| **配置与回归单测** | `oc2_rl/configs/a100_native_v4_{mvp,all43,1_4_proof}.yaml`<br>`oc2_rl/tests/test_native_real.py`<br>`data/levels/*` | MVP 4 关 / 全战役 43 关 / `1-4` 单关配置、全 44 关离线回归单测与导出元数据 |
+| **双塔网络与训练引擎** | `oc2_rl/real_native/{native_model,train_native_real,real_plr,eval_native_real}.py`<br>`oc2_rl/algo/curiosity.py` | 零 Dropout 独立双塔 Actor/Critic、连续时间 Semi-MDP GAE、分场景门控探索与均衡、真 PLR 43 关课程、真机确定性评测 |
+| **配置与回归单测** | `oc2_rl/configs/a100_{v414_verify4,native_v414_all43,native_v414_all43_cont40m}.yaml`<br>`oc2_rl/tests/`<br>`data/levels/*` | 4 关快速验证 / 全战役 43 关 / 40M 续训配置、离线回归单测与导出元数据 |
 
 ---
 
@@ -54,7 +54,7 @@ python -m pytest oc2_rl/tests -q
 # A100 启动 / 优雅停机
 cd ~/overcooked-agent
 .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/a100_native_v4_mvp.yaml
+  --config oc2_rl/configs/a100_v414_verify4.yaml
 touch ~/overcooked-agent/runs/<run_dir>/STOP
 ```
 

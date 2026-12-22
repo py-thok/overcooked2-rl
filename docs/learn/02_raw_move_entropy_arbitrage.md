@@ -180,11 +180,11 @@ if ((op0 == OP_RAW_MOVE || op0 == OP_WAIT) && (op1 == OP_RAW_MOVE || op1 == OP_W
     _maxDt = Mathf.Min(_maxDt, 0.40f);
 ```
 
-`max_skill_dt = 1.8`、`skill_timescale = 2.0`、`dt_ref = 0.65`（[a100_native_v4_all43.yaml:25-26,94](../../oc2_rl/configs/a100_native_v4_all43.yaml#L25-L26)）。`0.40s` 本身是为了响应式转向/驾驶浮台，不是错误；错误在于它和"每步熵奖励"叠加后，变成了高频领奖通道。
+`max_skill_dt = 1.8`、`skill_timescale = 2.0`、`dt_ref = 0.65`（当时全 43 关配置 `a100_native_v4_all43.yaml:25-26,94`，现已归档移除）。`0.40s` 本身是为了响应式转向/驾驶浮台，不是错误；错误在于它和"每步熵奖励"叠加后，变成了高频领奖通道。
 
 ### 4.2 `dt` 压缩轨迹视界：52.8s < 60s
 
-`rollout_steps = 96`（[a100_native_v4_all43.yaml:83](../../oc2_rl/configs/a100_native_v4_all43.yaml#L83)）。在 `s_balloon_2_2` 上，`RAW_MOVE` 占比升高把平均 `dt` 压到约 **`0.55s`**：
+`rollout_steps = 96`（当时 `a100_native_v4_all43.yaml:83`，现已归档移除）。在 `s_balloon_2_2` 上，`RAW_MOVE` 占比升高把平均 `dt` 压到约 **`0.55s`**：
 
 \[
 96 \times 0.55\text{s} = 52.8\text{s} < 60\text{s（一个完整摆渡周期）}.
@@ -200,7 +200,7 @@ if ((op0 == OP_RAW_MOVE || op0 == OP_WAIT) && (op1 == OP_RAW_MOVE || op1 == OP_W
 
 ### 4.3 分场景熵系数把套利放大到最难的场景
 
-`compute_per_traj_ent_coefs` 对每条轨迹使用所在场景的 `plr.ent_coef`（[train_native_real.py:157-177](../../oc2_rl/real_native/train_native_real.py#L157-L177)）。未解决/新解锁场景返回 `ent_start`（全 43 关配置为 `0.012`，[a100_native_v4_all43.yaml:97](../../oc2_rl/configs/a100_native_v4_all43.yaml#L97)），因为 `plr.ent_coef` 的 `eff_prog = min(progress, conf * succ_ema)`，成功率低时 `eff_prog` 小（[real_plr.py:119-133](../../oc2_rl/real_native/real_plr.py#L119-L133)）。`s_balloon_2_2` 正是 Tier-1 里未掌握的场景，于是它拿到**最高的熵系数**，同时又是"低 `ent_ok` + 长摆渡周期"的场景——套利的三要素（高 `ec`、高 `Q` 收益、短步高频）在同一关重合。
+`compute_per_traj_ent_coefs` 对每条轨迹使用所在场景的 `plr.ent_coef`（[train_native_real.py:157-177](../../oc2_rl/real_native/train_native_real.py#L157-L177)）。未解决/新解锁场景返回 `ent_start`（当时全 43 关配置为 `0.012`，`a100_native_v4_all43.yaml:97`），因为 `plr.ent_coef` 的 `eff_prog = min(progress, conf * succ_ema)`，成功率低时 `eff_prog` 小（[real_plr.py:119-133](../../oc2_rl/real_native/real_plr.py#L119-L133)）。`s_balloon_2_2` 正是 Tier-1 里未掌握的场景，于是它拿到**最高的熵系数**，同时又是"低 `ent_ok` + 长摆渡周期"的场景——套利的三要素（高 `ec`、高 `Q` 收益、短步高频）在同一关重合。
 
 ### 4.4 部分方向被 `raw_ok` 屏蔽时
 

@@ -16,7 +16,6 @@ namespace OC2StateBridge
     {
         private StateServer _server;
         private float _nextPassiveCollect;
-        private float _lastWorkRealTime;
         private float _maxIdleSec = 300f;
         private float _watchdogSec = 45f;
         private long _lastMainTickTicks = DateTime.UtcNow.Ticks;
@@ -74,7 +73,6 @@ namespace OC2StateBridge
                     System.Globalization.CultureInfo.InvariantCulture, out _watchdogSec);
             }
 
-            _lastWorkRealTime = Time.realtimeSinceStartup;
             Interlocked.Exchange(ref _lastMainTickTicks, DateTime.UtcNow.Ticks);
             Logger.LogInfo("[OC2Bridge v4] awake, starting state server on 127.0.0.1:" + port +
                 " (watchdog=" + _watchdogSec + "s, idle=" + _maxIdleSec + "s)");
@@ -173,14 +171,9 @@ namespace OC2StateBridge
             }
 
             InputInjector.EnsureHooked(Logger);
-            bool hadWork = _server.HasPendingWork || EnvControl.IsStepping || EnvControl.AutoSkipIntro;
             _server.DrainActions(DispatchCommand);
             _server.DrainSync(DispatchSync);
             EnvControl.TickPendingLoad(Logger);
-            if (hadWork || EnvControl.IsStepping || EnvControl.AutoSkipIntro)
-            {
-                _lastWorkRealTime = Time.realtimeSinceStartup;
-            }
 
             // Event-driven ~0%-CPU pause wait: blocks up to 100ms (still 450x faster than 45s watchdog)
             // and wakes in <0.05ms as soon as Python sends the next TCP command!
@@ -411,8 +404,7 @@ namespace OC2StateBridge
                 {
                     int iv = 0;
                     int.TryParse(kv[1], out iv);
-                    if (kv[0] == "target_fps") Application.targetFrameRate = iv;
-                    else if (kv[0] == "capture_fps") Time.captureFramerate = iv;
+                    if (kv[0] == "capture_fps") Time.captureFramerate = iv;
                     else if (kv[0] == "skill_timescale")
                     {
                         float fv = 2.0f;

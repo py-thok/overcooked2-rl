@@ -27,7 +27,6 @@ from oc2_rl.real_native.native_env import _shm_layout
 from oc2_rl.real_native.native_model import PAIR_EDGE_DIM, NativeRealMAPPOAgent, ThermometerPairwiseKernel
 from oc2_rl.real_native.native_obs import (
     COOK_STEP_TO_IDX,
-    D_ENT,
     D_ENT_V414,
     D_GLOB,
     EGO_GRID_C,
@@ -48,7 +47,6 @@ from oc2_rl.real_native.native_obs import (
 )
 from oc2_rl.real_native.train_native_real import (
     RunningAdvantageRMS,
-    combine_advantages_scaled,
     compute_gae_vec_exact,
 )
 

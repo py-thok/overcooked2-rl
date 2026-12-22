@@ -781,10 +781,5 @@ namespace OC2StateBridge
             Time.timeScale = _desiredTimeScale;
             Time.fixedDeltaTime = 0.02f;
         }
-
-        public static float GetTimeScale()
-        {
-            return _desiredTimeScale;
-        }
     }
 }

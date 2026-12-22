@@ -30,10 +30,6 @@
       <HintPath>$(OC2Managed)\Assembly-CSharp.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Assembly-CSharp-firstpass">
-      <HintPath>$(OC2Managed)\Assembly-CSharp-firstpass.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
     <Reference Include="UnityEngine">
       <HintPath>$(OC2Managed)\UnityEngine.dll</HintPath>
       <Private>false</Private>

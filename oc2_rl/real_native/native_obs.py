@@ -87,7 +87,6 @@ V414_CUR_PLATE_SLICE = (20, 32)  # Channel 2: plating + plated cooker modalities
 V414_CUR_TOPO_SLICE = (32, 48)   # Channel 3: strictly monotonic physical topology & platform boarding subspace
 V414_CUR_SLICES = (V414_CUR_CHOP_SLICE, V414_CUR_COOK_SLICE, V414_CUR_PLATE_SLICE, V414_CUR_TOPO_SLICE)
 V414_CUR_PROC_DIM = 32          # Legacy boundary: proc [0..32) vs topo [32..48)
-V414_CUR_TOPO_DIM = 16
 D_GLOB = 32
 EGO_GRID_C = 10
 EGO_GRID_SZ = 9
@@ -2301,9 +2300,3 @@ def apply_intent_features(
             s_tid = int(s_tid)
             if s_op in (OP_INTERACT, OP_WORK, OP_THROW_AT) and s_tid != 0:
                 ent[:n_valid][eids[:n_valid] == s_tid, INTENT_SELF] = _strength(self_idx)
-
-
-# Backward-compatible aliases
-NativeObs = NativeObsV4
-NativeObsBuilder = NativeObsBuilderV4
-NATIVE_ACTIONS = MAX_ACTIONS

@@ -122,24 +122,6 @@ def apply_stall_cooldown_mask(obs: NativeObsV4, blocked: Dict[int, set]) -> int:
                     cleared += 1
     return cleared
 
-ALL_44_REAL_SCENES: List[str] = [
-    # Tier 0: World 1 (Sashimi, Sushi, Dynamic Earthquake, Balloon Pasta)
-    "s_sushi_1_1", "s_sushi_1_2", "s_sushi_1_3", "s_sushi_1_4", "s_dynamic_Stage_01", "s_balloon_1_5",
-    # Tier 1: World 2 (Fryer, Burrito, Pasta, Rafts, Mines)
-    "s_rapids_2_1", "s_balloon_2_3", "s_balloon_2_2", "s_mine_2_4", "s_mine_2_5", "s_mine_2_6", "s_mine_5_3", "s_rapids_3_5",
-    # Tier 2: World 3 & 4 (Ovens, Pizza, Portals, Conveyors, Auto-Spawners, Dynamic Earthquakes)
-    "s_wizard_3_1", "s_wizard_3_2", "s_wizard_3_3", "s_wizard_5_5",
-    "s_dynamic_stage_02", "s_sushi_4_1", "s_rapids_4_2A", "s_mine_4_3",
-    "s_sushi_4_5", "s_mine_4_6",
-    # Tier 3: Moving Platforms, Mixers, Cakes, Pancakes, DimSum, Space, All 8 Kevin Levels
-    "MovingPlatform2", "MovingPlatform3", "MovingPlatform4", "MovingPlatform5",
-    "s_balloon_5_2", "s_wizard_school_3_4", "s_dynamic_stage_03",
-    "s_balloon_6_4", "s_space_6_2", "s_sushi_5_1", "s_space_6_5_GTG",
-    "s_city_h1", "s_city_h2", "s_city_h3", "s_city_h4",
-    "s_city_h5", "s_city_h6", "s_city_h7", "s_city_h8",
-    "s_tutorial_01",
-]
-
 MVP_4_SCENES: List[str] = [
     "s_sushi_1_1",          # Simple sashimi (chop + plate + serve)
     "s_sushi_1_4",          # Full sushi + travelators + dishwashing + 3 pots
@@ -393,8 +375,6 @@ class OC2NativeRealEnv:
         self._prev_score: float = 0.0
         self._prev_ops: Tuple[int, int] = (OP_WAIT, OP_WAIT)
         self._prev_changed: Tuple[float, float] = (1.0, 1.0)
-        self._prev_reward: float = 0.0
-        self._prev_score_delta: float = 0.0
         self._step_count: int = 0
         self._ep_game_dt: float = 0.0
         self._episode_count: int = 0
@@ -523,21 +503,10 @@ class OC2NativeRealEnv:
             self._cli.quit()
             raise RuntimeError("Env closing during boot")
         assert self._cli.ping(), f"PING failed on port {self.port}"
-        self._cli.set_config("janitor", 0)
-        self._cli.set_config("clean_interact", 1)
         self._cli.set_config("skill_timescale", float(self.skill_timescale))
         self._cli.set_timescale(8.0)
         self._cli.set_paused(False)
         self._current_scene = None
-
-    def _ensure_alive(self) -> None:
-        if self._proc is None or self._proc.poll() is not None or self._cli is None:
-            self._spawn_process()
-            return
-        if self.max_rss_mb > 0:
-            self._last_rss_mb = _read_rss_mb(self._proc.pid)
-            if self._last_rss_mb > self.max_rss_mb:
-                self._spawn_process()
 
     def _load_or_reset_scene(self, scene: str, timeout: float = 22.0) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Load/reset scene using ZERO-PhysX `GET_STATUS` polling until true `round_active == True` (2P Co-op)."""
@@ -769,8 +738,6 @@ class OC2NativeRealEnv:
         self._prev_score = float(rnd.get("score", 0.0) or 0.0)
         self._prev_ops = (OP_WAIT, OP_WAIT)
         self._prev_changed = (1.0, 1.0)
-        self._prev_reward = 0.0
-        self._prev_score_delta = 0.0
         self._step_count = 0
         self._ep_game_dt = 0.0
         self._episode_count += 1
@@ -845,8 +812,6 @@ class OC2NativeRealEnv:
         reward = d_score / 20.0
         self._prev_ops = (op0, op1)
         self._prev_changed = (chg0, chg1)
-        self._prev_reward = reward
-        self._prev_score_delta = d_score
 
         raw_trem = rnd.get("time_remaining")
         t_rem = float(raw_trem) if (raw_trem is not None and float(raw_trem) >= 0.0) else 999.0

@@ -37,9 +37,7 @@ from oc2_rl.algo.curiosity import (
 )
 from oc2_rl.algo.sil import SILReplay
 from oc2_rl.real_native.native_env import (
-    ALL_44_REAL_SCENES,
     MVP_4_SCENES,
-    ParallelNativeRealVecEnv,
     make_native_vec_env,
 )
 from oc2_rl.real_native.native_model import NativeRealMAPPOAgent
@@ -374,8 +372,10 @@ def resume_training_state(
     rnd: nn.Module,
     plr: Optional[RealCampaignPLR],
     tag: str,
+    adv_ext_rms: Optional["RunningAdvantageRMS"] = None,
+    adv_int_rms: Optional["RunningAdvantageRMS"] = None,
 ) -> Tuple[int, int]:
-    """Load model / RND / PLR state from `cfg['resume_ckpt']`; returns (start_upd, global_steps)."""
+    """Load model / RND / PLR / adv RMS state from `cfg['resume_ckpt']`; returns (start_upd, global_steps)."""
     resume_ckpt = cfg.get("resume_ckpt")
     start_upd, global_steps = 1, 0
     if not (resume_ckpt and os.path.exists(resume_ckpt)):
@@ -390,6 +390,10 @@ def resume_training_state(
     if plr is not None and "plr" in ck and ck["plr"] is not None:
         plr.load_state_dict(ck["plr"], reset_unlocked=bool(plr_cfg.get("reset_unlocked_on_resume", False)))
         print(f"[{tag}] PLR resumed: unlocked_tiers={plr.unlocked_tiers}", flush=True)
+    if adv_ext_rms is not None and ck.get("adv_ext_rms") is not None:
+        adv_ext_rms.load_state_dict(ck["adv_ext_rms"])
+    if adv_int_rms is not None and ck.get("adv_int_rms") is not None:
+        adv_int_rms.load_state_dict(ck["adv_int_rms"])
     if bool(cfg.get("resume_keep_step", True)):
         start_upd = int(ck.get("update", 0)) + 1
         global_steps = int(ck.get("global_steps", 0))
@@ -1290,7 +1294,12 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
         plr = make_plr_from_cfg(plr_cfg, tiers, seed)
 
     resume_ckpt = cfg.get("resume_ckpt")
-    start_upd, global_steps = resume_training_state(cfg, plr_cfg, device, agent, rnd, plr, tag="NativeV4-2P-ASYNC")
+    adv_ext_rms = RunningAdvantageRMS(beta=0.02)
+    adv_int_rms = RunningAdvantageRMS(beta=0.02)
+    start_upd, global_steps = resume_training_state(
+        cfg, plr_cfg, device, agent, rnd, plr, tag="NativeV4-2P-ASYNC",
+        adv_ext_rms=adv_ext_rms, adv_int_rms=adv_int_rms,
+    )
 
     opt = build_ppo_optimizer(
         agent,
@@ -1363,15 +1372,6 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             capacity=int(c_cfg.get("ep_capacity", 128)),
             k=int(c_cfg.get("ep_k", 5)),
         )
-    adv_ext_rms = RunningAdvantageRMS(beta=0.02)
-    adv_int_rms = RunningAdvantageRMS(beta=0.02)
-    if resume_ckpt and os.path.exists(resume_ckpt):
-        try:
-            _ck_rms = torch.load(resume_ckpt, map_location="cpu", weights_only=False)
-            adv_ext_rms.load_state_dict(_ck_rms.get("adv_ext_rms"))
-            adv_int_rms.load_state_dict(_ck_rms.get("adv_int_rms"))
-        except Exception:
-            pass
     seeded_envs: set[int] = set()
 
     # v4.13 Self-Imitation Learning success replay (optional, config `sil.enabled`)
@@ -1564,8 +1564,6 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 buf.resets[:, b] = v["resets"][sl]
                 buf.actions[:, b] = v["actions"][sl]
                 buf.logp[:, b] = v["logp"][sl]
-                buf.v_ext[:, b] = v["v_ext"][sl]
-                buf.v_int[:, b] = v["v_int"][sl]
                 buf.r_ext[:, b] = v["r_ext"][sl]
                 buf.terminated[:, b] = v["terminated"][sl]
                 buf.truncated[:, b] = v["truncated"][sl]
@@ -1816,9 +1814,6 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 sc_b = traj_scenes[b]
                 if not sc_b:
                     continue
-                if plr is not None:
-                    lp_b = float(np.mean(np.abs(adv_ext[:, b]))) + 0.5 * float(np.mean(np.abs(adv_int[:, b])))
-                    plr.record_learning_potential(sc_b, lp_b)
                 cs_b = buf.curiosity_state[:, b]
                 _acc_scene(sc_b, "trajs", 1.0)
                 _acc_scene(sc_b, "steps", float(T))

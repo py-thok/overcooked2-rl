@@ -95,7 +95,7 @@
 </head>
 <body>
 <header>
-  <h1 id="page-title">OC2 v4.11 Training Monitor</h1>
+  <h1 id="page-title">OC2 v4.14 Training Monitor</h1>
   <span class="badge ver" id="run-badge">加载中…</span>
   <span id="status"><span class="dot" id="dot"></span><span id="status-text">连接中…</span></span>
   <div class="toolbar">
@@ -148,7 +148,6 @@
   let rows = [];
   let sceneAudits = [];
   let charts = {};
-  let lastOk = 0;
 
   const $ = (id) => document.getElementById(id);
   const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -512,7 +511,6 @@
         throw new Error('empty');
       }
       rows = parsed;
-      lastOk = Date.now();
       const r = rows[rows.length - 1];
       if (IS_ARCHIVE) {
         setStatus('archive', `静态快照 · u${r.update} · 共 ${rows.length} 行（已冻结）`);
