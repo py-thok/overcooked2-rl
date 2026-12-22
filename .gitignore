@@ -24,3 +24,6 @@ mod/OC2StateBridge/obj/
 
 # 外部参考书本地静态镜像（不入库）
 docs/hands-on-modern-rl/
+
+# 本地协作配置（不入库）
+CLAUDE.md
