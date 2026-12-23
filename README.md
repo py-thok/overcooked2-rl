@@ -15,14 +15,14 @@
 
 ## Demo
 
-<!-- Placeholder video using Sushi 1-2; drag-and-drop an MP4 into GitHub's README editor to replace with a native GitHub video player if desired. -->
+<!-- GIF teaser links to the full highlight reel MP4; drag-and-drop the MP4 into GitHub's README editor to swap in a native video player if desired. -->
 <p align="center">
-  <a href="assets/demo_sushi_1_2.mp4">
-    <img src="assets/demo_sushi_1_2.gif" alt="Sushi 1-2 live rollout preview" width="88%">
+  <a href="assets/demo_highlights.mp4">
+    <img src="assets/demo_highlights.gif" alt="Overcooked! 2 highlight reel with policy HUD overlay" width="88%">
   </a>
 </p>
 <p align="center">
-  <sub>Live evaluation on <b>Sushi 1-2</b> with policy HUD overlay (placeholder clip; click to open <a href="assets/demo_sushi_1_2.mp4">MP4</a>).</sub>
+  <sub>Click to open the full highlight reel <a href="assets/demo_highlights.mp4">MP4</a>.</sub>
 </p>
 
 ## How It Works

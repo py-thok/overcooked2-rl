@@ -15,14 +15,14 @@
 
 ## 演示视频
 
-<!-- 当前使用 Sushi 1-2 视频占位；后续可直接把正式 MP4 拖进 GitHub README 编辑器替换成原生视频播放器。 -->
+<!-- GIF 预览链接到完整集锦 MP4；需要时可直接把 MP4 拖进 GitHub README 编辑器替换成原生视频播放器。 -->
 <p align="center">
-  <a href="assets/demo_sushi_1_2.mp4">
-    <img src="assets/demo_sushi_1_2.gif" alt="Sushi 1-2 实机演示预览" width="88%">
+  <a href="assets/demo_highlights.mp4">
+    <img src="assets/demo_highlights.gif" alt="Overcooked! 2 多关卡精彩集锦与策略 HUD 叠加" width="88%">
   </a>
 </p>
 <p align="center">
-  <sub><b>Sushi 1-2</b> 实机运行与策略 HUD 叠加预览（占位视频，点击打开 <a href="assets/demo_sushi_1_2.mp4">MP4</a>）。</sub>
+  <sub>点击打开完整精彩集锦 <a href="assets/demo_highlights.mp4">MP4</a>。</sub>
 </p>
 
 ## 工作原理
