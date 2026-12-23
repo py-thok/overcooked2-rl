@@ -36,7 +36,6 @@ class EpisodicNoveltyTracker:
         revisit_tol: float = 1e-4,
     ):
         self.num_envs = num_envs
-        self.state_dim = state_dim
         self.capacity = capacity
         self.k = k
         self.c = c
@@ -90,23 +89,14 @@ class EpisodicNoveltyTracker:
             self._len[e] = n + 1
         return float(np.clip(val * 0.5, 0.05, 1.5))
 
-    def score_and_add(self, z_batch: np.ndarray) -> np.ndarray:
-        """Compute episodic novelty r_ep in [0.05, 1.5] for batch (E, D) and insert into episodic memory."""
-        E = z_batch.shape[0]
-        out = np.empty((E,), dtype=np.float32)
-        for e in range(E):
-            out[e] = self.score_and_add_one(e, z_batch[e])
-        return out
-
 
 class RNDModule(nn.Module):
     """Random Network Distillation (Burda et al. 2018) with ZERO Dropout."""
 
-    def __init__(self, in_dim: int = 48, feat_dim: int = 128, lr: float = 3e-4, min_rms: float = 0.25):
+    def __init__(self, in_dim: int = 48, feat_dim: int = 128, lr: float = 3e-4):
         super().__init__()
         self.in_dim = in_dim
         self.feat_dim = feat_dim
-        self.min_rms = float(min_rms)
 
         # Frozen random target network (never updated!)
         self.target = nn.Sequential(
@@ -135,8 +125,6 @@ class RNDModule(nn.Module):
         self.register_buffer("obs_mean", torch.zeros(in_dim))
         self.register_buffer("obs_var", torch.ones(in_dim))
         self.register_buffer("obs_count", torch.tensor(1e-4))
-        self.register_buffer("rew_var", torch.ones(1))
-        self.register_buffer("rew_count", torch.tensor(1e-4))
         # Centered running stats of the raw prediction error for the NGU life-long modulator
         # alpha = clip(1 + (err - mu) / sigma, 1, L) (Badia et al. 2020).
         self.register_buffer("err_mean", torch.zeros(1))
@@ -173,9 +161,6 @@ class RNDModule(nn.Module):
         self.update_obs_stats(z)
         zn = self._normalize_obs(z.detach().reshape(-1, self.in_dim).float())
         raw_err = (self.predictor(zn) - self.target(zn)).pow(2).mean(dim=-1)
-        b_ms = raw_err.pow(2).mean().clamp_min(1e-4)
-        self.rew_var.copy_(b_ms.view(1))
-        self.rew_count.fill_(1.0)
         self.err_mean.copy_(raw_err.mean().view(1))
         self.err_var.copy_(raw_err.var(unbiased=False).clamp_min(1e-8).view(1))
         self.err_count.fill_(1.0)
@@ -207,15 +192,8 @@ class RNDModule(nn.Module):
         pred = self.predictor(zn)
         per_sample = (pred - tgt).pow(2).mean(dim=-1)
 
-        # Update running uncentered second moment E[err^2] (true RMS scale, immune to small-variance blowup!)
+        # Update centered running stats of raw prediction error for the NGU life-long modulator
         with torch.no_grad():
-            b_ms = per_sample.detach().pow(2).mean().clamp_min(1e-4)
-            if self.rew_count.item() < 1.0:
-                self.rew_var.copy_(b_ms.view(1))
-                self.rew_count.fill_(1.0)
-            else:
-                self.rew_var.mul_(0.95).add_(b_ms.view(1) * 0.05)
-                self.rew_count.add_(1.0)
             e_mean = per_sample.detach().mean().view(1)
             e_var = per_sample.detach().var(unbiased=False).clamp_min(1e-8).view(1)
             if self.err_count.item() < 0.5:
@@ -248,7 +226,6 @@ class FactoredRNDModule(nn.Module):
         weights: Sequence[float] = (1.0, 1.0),
         feat_dim: int = 128,
         lr: float = 3e-4,
-        min_rms: float = 0.25,
     ):
         super().__init__()
         self.slices: Tuple[Tuple[int, int], ...] = tuple((int(s), int(e)) for s, e in slices)
@@ -256,7 +233,7 @@ class FactoredRNDModule(nn.Module):
         assert len(self.slices) == len(self.weights) and len(self.slices) >= 1
         sub_feat = max(32, int(feat_dim) // len(self.slices))
         self.channels = nn.ModuleList([
-            RNDModule(in_dim=e - s, feat_dim=sub_feat, lr=lr, min_rms=min_rms)
+            RNDModule(in_dim=e - s, feat_dim=sub_feat, lr=lr)
             for s, e in self.slices
         ])
 
@@ -354,10 +331,6 @@ class FactoredEpisodicNoveltyTracker:
     def seed_one(self, env_idx: int, z: np.ndarray) -> None:
         self.seed_hwm_one(env_idx, z)
         self.seed_tracker_one(env_idx, z)
-
-    def seed_batch(self, z_batch: np.ndarray) -> None:
-        for e in range(z_batch.shape[0]):
-            self.seed_one(e, z_batch[e])
 
     def advance_one(
         self,

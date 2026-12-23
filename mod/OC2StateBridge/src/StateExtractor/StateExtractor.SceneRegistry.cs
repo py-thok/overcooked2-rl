@@ -13,22 +13,12 @@ namespace OC2StateBridge
     public static partial class StateExtractor
     {
         private static GameObject[] _players = new GameObject[0];
-        private static float _nextPlayerScan;
         private static GridManager _grid;
-        private static float _nextGridScan;
-        private static ServerCookingHandler[] _cookers = new ServerCookingHandler[0];
-        private static float _nextCookerScan;
-        private static ServerMixingHandler[] _mixers = new ServerMixingHandler[0];
-        private static float _nextMixerScan;
         private static ServerWashingStation[] _sinks = new ServerWashingStation[0];
-        private static float _nextSinkScan;
         private static PhysicalAttachment[] _items = new PhysicalAttachment[0];
         private static float _nextItemScan;
         private static int _seq;
-        private static string _stationsJson = "{}";
-        private static float _nextStationScan;
         private static string _levelInfoJson = "{}";
-        private static float _nextLevelInfoScan;
         private static System.Collections.Generic.HashSet<int> _heldIds = new System.Collections.Generic.HashSet<int>();
         private static string _cachedScene = "";
 
@@ -100,7 +90,6 @@ namespace OC2StateBridge
             public int SignY;
         }
         private static readonly CachedPlayerComps[] _playerComps = new CachedPlayerComps[2];
-        private static readonly System.Collections.Generic.List<Collider> _v4LiftCandCols = new System.Collections.Generic.List<Collider>(64);
         private static readonly System.Collections.Generic.List<LiftCandMeta> _v4LiftCandMeta = new System.Collections.Generic.List<LiftCandMeta>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMinY = new System.Collections.Generic.Dictionary<int, float>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMaxY = new System.Collections.Generic.Dictionary<int, float>(64);
@@ -188,13 +177,6 @@ namespace OC2StateBridge
             _v4StationScene = "";
             _cachedMaskScene = "";
             _nextV4StationScan = 0f;
-            _nextPlayerScan = 0f;
-            _nextGridScan = 0f;
-            _nextStationScan = 0f;
-            _nextLevelInfoScan = 0f;
-            _nextCookerScan = 0f;
-            _nextMixerScan = 0f;
-            _nextSinkScan = 0f;
             _nextItemScan = 0f;
             _players = new GameObject[0];
             _grid = null;
@@ -207,7 +189,6 @@ namespace OC2StateBridge
             _v4StationVy.Clear();
             _v4StationDynNow.Clear();
             _v4MotionPrevTime = -1f;
-            _v4LiftCandCols.Clear();
             _v4LiftCandMeta.Clear();
             _playerComps[0] = new CachedPlayerComps();
             _playerComps[1] = new CachedPlayerComps();
@@ -311,7 +292,6 @@ namespace OC2StateBridge
         {
             if (forceRescan || _players == null || _players.Length < 2 || _players[0] == null || _players[1] == null)
             {
-                _nextPlayerScan = Time.realtimeSinceStartup + 1.0f;
                 try { _players = GameObject.FindGameObjectsWithTag("Player"); }
                 catch { _players = new GameObject[0]; }
                 Array.Sort(_players, delegate (GameObject a, GameObject b)
@@ -845,7 +825,6 @@ namespace OC2StateBridge
                 _v4Platforms.Clear();
             _v4PlatformColToId.Clear();
             _v4PlatformRootToId.Clear();
-                _v4LiftCandCols.Clear();
                 _v4LiftCandMeta.Clear();
                 _v4LiftMinY.Clear();
                 _v4LiftMaxY.Clear();
@@ -1213,7 +1192,7 @@ namespace OC2StateBridge
 
             // Scan ground-layer slab colliders ONCE per scene to detect station-less vertical elevators (e.g. s_city_h3)
             // (previously re-ran FindObjectsOfType<Collider>() every 5s on all 42 non-lift levels -> 66ms CPU spikes!)
-            if (newScene || _v4LiftCandCols.Count == 0)
+            if (newScene || _v4LiftCandMeta.Count == 0)
             {
                 try
                 {
@@ -1237,7 +1216,6 @@ namespace OC2StateBridge
                         if (b.size.x < 0.4f || b.size.x > 18.0f || b.size.z < 0.4f || b.size.z > 18.0f) continue;
                         int cid = col.GetInstanceID();
                         if (_v4LiftMinY.ContainsKey(cid)) continue;
-                        _v4LiftCandCols.Add(col);
                         GridManager liftGm = col.GetComponentInParent<GridManager>();
                         bool isStFloor = (col.GetComponentInChildren<ClientAttachStation>() != null) ||
                             (liftGm != null && !string.Equals(liftGm.gameObject.name, "GridManager", StringComparison.Ordinal) &&

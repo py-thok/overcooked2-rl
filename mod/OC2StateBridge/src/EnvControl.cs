@@ -266,7 +266,6 @@ namespace OC2StateBridge
                     if (isLoading || curScene == "Loading" || (!string.IsNullOrEmpty(_introTargetScene) && curScene != _introTargetScene))
                         _introSawUnload = true;
                     _paused = false;
-                    _stepping = false;
                     Time.captureFramerate = 25;
                     Time.fixedDeltaTime = 0.02f;
                     SetTimeScaleBoth(6f);
@@ -296,7 +295,6 @@ namespace OC2StateBridge
                         // Still on the OLD scene instance right after LoadLevel/RestartLevel was queued!
                         // Advance StartTransitionUp (1.0s) in ~5 frames instead of 1.0x real-time busy-spin.
                         _paused = false;
-                        _stepping = false;
                         Time.captureFramerate = 25;
                         Time.fixedDeltaTime = 0.02f;
                         SetTimeScaleBoth(6f);
@@ -334,7 +332,6 @@ namespace OC2StateBridge
 
                     // Fast-forward Ready/Go UI timers cleanly (~10 frames total at dt=0.24s/frame)
                     _paused = false;
-                    _stepping = false;
                     Time.captureFramerate = 25;
                     Time.fixedDeltaTime = 0.02f;
                     SetTimeScaleBoth(6f);
@@ -352,7 +349,6 @@ namespace OC2StateBridge
                 _introTargetScene = null;
                 _introSawUnload = false;
                 _paused = true;
-                _stepping = false;
                 if (_headless)
                 {
                     Time.captureFramerate = 25;
@@ -379,8 +375,6 @@ namespace OC2StateBridge
                 string scene = SceneManager.GetActiveScene().name;
                 SkillExecutor.Cancel();
                 _paused = false;
-                _stepping = false;
-                _stepCallback = null;
                 _introTargetScene = scene;
                 _introSawUnload = false;
                 _autoSkipIntro = true;
@@ -523,8 +517,6 @@ namespace OC2StateBridge
                 string curScene = SceneManager.GetActiveScene().name;
                 SkillExecutor.Cancel();
                 _paused = false;
-                _stepping = false;
-                _stepCallback = null;
                 GameSession session = GameUtils.GetGameSession();
                 if (session == null || session.Progress == null
                     || session.TypeSettings.Type != GameSession.GameType.Cooperative)
@@ -611,50 +603,22 @@ namespace OC2StateBridge
             }
         }
 
-        public static bool SetPlayerPos(int player, Vector3 pos, ManualLogSource log)
-        {
-            GameObject[] players = GameObject.FindGameObjectsWithTag("Player");
-            Array.Sort(players, delegate (GameObject a, GameObject b)
-            {
-                return string.CompareOrdinal(a.name, b.name);
-            });
-            if (player < 0 || player >= players.Length) return false;
-            Rigidbody rb = players[player].GetComponent<Rigidbody>();
-            if (rb != null)
-            {
-                rb.velocity = Vector3.zero;
-                rb.angularVelocity = Vector3.zero;
-                rb.position = pos;
-            }
-            players[player].transform.position = pos;
-            return true;
-        }
-
         private static float _desiredTimeScale = 1f;
         public static float SkillTimeScale = 2.0f; // 12.5Hz Update (dt=0.08s) + 50Hz exact FixedUpdate (0.02s)
         private static bool _paused = false;
         private static bool _headless = false;
-
-        // Legacy primitive lockstep state (kept for backward compatibility)
-        private static bool _stepping = false;
-        private static float _stepRemaining = 0f;
-        private static float _stepWallStart = 0f;
-        private static int _stepFrames = 0;
-        private static float _stepAccumDt = 0f;
-        private static Action<string> _stepCallback = null;
 
         public static float LastStepMs;
         public static int LastStepFrames;
         public static float LastStepDt;
 
         public static bool IsPaused { get { return _paused; } }
-        public static bool IsStepping { get { return _stepping || SkillExecutor.IsActive; } }
+        public static bool IsStepping { get { return SkillExecutor.IsActive; } }
         public static bool IsHeadless { get { return _headless; } }
 
         public static void SetPaused(bool paused, ManualLogSource log)
         {
             _paused = paused;
-            if (!paused) _stepping = false;
             ApplyTimeScale();
             if (log != null) log.LogInfo("[OC2Bridge] paused = " + paused);
         }
@@ -663,48 +627,6 @@ namespace OC2StateBridge
         {
             _paused = paused;
             ApplyTimeScale();
-        }
-
-        public static void StartLockstep(float dtGameSec, Action<string> onComplete)
-        {
-            _autoSkipIntro = false;
-            _stepping = true;
-            _paused = false;
-            _stepRemaining = Mathf.Max(dtGameSec, 0.001f);
-            _stepWallStart = Time.realtimeSinceStartup;
-            _stepFrames = 0;
-            _stepAccumDt = 0f;
-            _stepCallback = onComplete;
-            ApplyTimeScale();
-        }
-
-        public static void TickLockstep(ManualLogSource log)
-        {
-            if (!_stepping) return;
-            float dt = Time.deltaTime;
-            _stepFrames++;
-            _stepAccumDt += dt;
-            _stepRemaining -= dt;
-            bool timedOut = (Time.realtimeSinceStartup - _stepWallStart) > 5.0f;
-            if (_stepRemaining <= 0.005f || timedOut)
-            {
-                _stepping = false;
-                _paused = true;
-                InputInjector.ReleaseEdgeButtons();
-                ApplyTimeScale();
-                LastStepFrames = _stepFrames;
-                LastStepDt = _stepAccumDt;
-                Action<string> cb = _stepCallback;
-                _stepCallback = null;
-                if (cb != null)
-                {
-                    string json = StateExtractor.CollectStep();
-                    LastStepMs = (Time.realtimeSinceStartup - _stepWallStart) * 1000f;
-                    cb(json);
-                }
-                if (timedOut && log != null)
-                    log.LogWarning("[OC2Bridge] STEP_SYNC hit 5s wall-clock safety timeout");
-            }
         }
 
         private static string _lastSlimmedScene = "";
@@ -835,7 +757,7 @@ namespace OC2StateBridge
                 Time.fixedDeltaTime = 0.02f;
                 return;
             }
-            if (_paused && !_stepping)
+            if (_paused)
             {
                 SetTimeScaleBoth(0f);
                 return;

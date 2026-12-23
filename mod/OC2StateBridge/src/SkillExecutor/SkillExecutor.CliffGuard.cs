@@ -170,12 +170,10 @@ namespace OC2StateBridge
             IMovingSurface curSurf = initSurf;
             IMovingSurface prevSurf = initPrevSurf;
             float curY = baseY;
-            bool hasInitBelt = (initSurf != null || initLiveTv.sqrMagnitude > 0.04f);
-            // Unity's rb.velocity is WORLD-frame (v_self + v_belt): subtract live belt velocity so
-            // s=0 never double-counts belt speed when predicting coasting or braking rollouts.
-            Vector3 relRbVel = hasInitBelt
-                ? new Vector3(curRbVel.x - initLiveTv.x, 0f, curRbVel.z - initLiveTv.y)
-                : curRbVel;
+            // In Overcooked! 2 (ClientPlayerControlsImpl_Default.cs:433-436 & RigidbodyMotion.cs:45),
+            // Travelator velocity is applied via rb.MovePosition(pos + beltVel * dt), NOT rb.velocity.
+            // Therefore rb.velocity is ALREADY purely self-velocity (v_self); never subtract initLiveTv!
+            Vector3 relRbVel = new Vector3(curRbVel.x, 0f, curRbVel.z);
             bool sceneHasTrav = StateExtractor.SceneHasTravelators || initSurf != null || initPrevSurf != null;
             bool haveCachedFloor = false;
             Collider cachedFloorCol = null;
@@ -213,29 +211,9 @@ namespace OC2StateBridge
                         }
                         if (Mathf.Abs(hitY - curY) <= 0.80f) curY = hitY;
                     }
-                    // On fast belts (>=1.8 m/s), never trust an instant 90-deg bend to cancel straight carry-over:
-                    // Overcooked! 2 GroundCast/SurfaceMovable lag carries chefs straight past the tile border (~0.8-1.6m).
-                    // Roll out along initLiveTv AND also check the seam-transition vector (vCmd + probedBelt)!
-                    if (s > 0 && initLiveTv.sqrMagnitude >= 3.24f)
-                    {
-                        Vector2 probedBelt = beltVel;
-                        beltVel = initLiveTv;
-                        if (hasCmd && (probedBelt - initLiveTv).sqrMagnitude > 2.25f)
-                        {
-                            Vector3 vAlt = new Vector3(vCmd.x + probedBelt.x, 0f, vCmd.z + probedBelt.y);
-                            float aSpd = vAlt.magnitude;
-                            if (aSpd > 0.35f)
-                            {
-                                Vector3 aDir = vAlt / aSpd;
-                                float aDist = aSpd * dtSim + 0.24f;
-                                float aWall = StateExtractor.DistanceToSolidBarrier(pos, aDir, aDist, curY, om);
-                                if (aDist <= aWall && IsOpenChasmPointMoving(
-                                    new Vector3(pos.x + aDir.x * aDist, curY, pos.z + aDir.z * aDist),
-                                    curY, lm, om, selfGid, selfFVel, tLook))
-                                    return false;
-                            }
-                        }
-                    }
+                    // Trust ProbeTravelatorVelWithPrev (matches SurfaceMovable -> Travelator.CalculateVelocityAtPoint 1:1
+                    // including CalculateForPrevSurface and CalculateForBorders!). Do NOT override beltVel = initLiveTv
+                    // across all s > 0, which falsely projects 90-deg turns straight off into chasms and locks fast-belt corners (s_mine_4_3).
                 }
                 haveCachedFloor = false;
                 cachedFloorCol = null;
@@ -634,11 +612,6 @@ namespace OC2StateBridge
                     bits |= (1 << i);
             }
             return bits;
-        }
-
-        internal static bool CanExecuteRawMove(GameObject pgo, Vector3 pos, Vector3 dir, out float mx, out float mz)
-        {
-            return ChooseSafeMove(pgo, null, dir, true, false, true, out mx, out mz);
         }
 
         /// <summary>Thin compatibility wrapper for IsSafeStepDirection callers (bank-edge & portal/lift checks).</summary>

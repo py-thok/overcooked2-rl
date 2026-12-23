@@ -32,7 +32,6 @@ namespace OC2StateBridge
             public Vector3 StallRefPos;
             public Vector3 StartPos;
             public Vector3 PrevPos;
-            public Vector3 WorldVelXZ;
 
             public int InitHeldId;
             public float InitWorkProg;
@@ -69,7 +68,6 @@ namespace OC2StateBridge
         private static float _elapsed = 0f;
         private static float _wallStart = 0f;
         private static int _frames = 0;
-        private static Action<string> _callback = null;
         private static StateServer.SyncRequest _syncReq = null;
         private static StateServer _syncServer = null;
         private static readonly StringBuilder _metaSb = new StringBuilder(256);
@@ -126,7 +124,6 @@ namespace OC2StateBridge
         public static void Cancel()
         {
             _active = false;
-            _callback = null;
             _syncReq = null;
             _syncServer = null;
             _activeLiftTid[0] = 0;
@@ -138,32 +135,10 @@ namespace OC2StateBridge
             InputInjector.ZeroAllInputs();
         }
 
-        public static void StartSkillStep(
-            int op0, int tid0, float dx0, float dz0,
-            int op1, int tid1, float dx1, float dz1,
-            float maxDt,
-            Action<string> onComplete,
-            ManualLogSource log)
-        {
-            StartSkillStepInternal(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, onComplete, null, null, log);
-        }
-
         public static void StartSkillStepBuilder(
             int op0, int tid0, float dx0, float dz0,
             int op1, int tid1, float dx1, float dz1,
             float maxDt,
-            StateServer.SyncRequest req,
-            StateServer server,
-            ManualLogSource log)
-        {
-            StartSkillStepInternal(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, null, req, server, log);
-        }
-
-        private static void StartSkillStepInternal(
-            int op0, int tid0, float dx0, float dz0,
-            int op1, int tid1, float dx1, float dz1,
-            float maxDt,
-            Action<string> onComplete,
             StateServer.SyncRequest syncReq,
             StateServer syncServer,
             ManualLogSource log)
@@ -178,7 +153,6 @@ namespace OC2StateBridge
             _elapsed = 0f;
             _frames = 0;
             _wallStart = Time.realtimeSinceStartup;
-            _callback = onComplete;
             _syncReq = syncReq;
             _syncServer = syncServer;
 
@@ -263,7 +237,6 @@ namespace OC2StateBridge
                 _activeLiftTid[idx] = 0;
             }
             t.PrevPos = t.StartPos;
-            t.WorldVelXZ = Vector3.zero;
             t.InitHeldId = GetHeldId(pgo);
             t.InitWorkProg = ReadTargetWorkProgress(t.TargetObj);
             t.InitSinkDirty = ReadTargetSinkDirty(t.TargetObj);
@@ -397,10 +370,8 @@ namespace OC2StateBridge
             mw.EndArray();
             mw.EndObject();
 
-            Action<string> cb = _callback;
             StateServer.SyncRequest sreq = _syncReq;
             StateServer ssrv = _syncServer;
-            _callback = null;
             _syncReq = null;
             _syncServer = null;
             if (sreq != null && ssrv != null)
@@ -408,12 +379,6 @@ namespace OC2StateBridge
                 StringBuilder sb = StateExtractor.CollectStepV4Builder(_metaSb);
                 EnvControl.LastStepMs = (Time.realtimeSinceStartup - _wallStart) * 1000f;
                 ssrv.CompleteStateFromBuilder(sreq, sb);
-            }
-            else if (cb != null)
-            {
-                string json = StateExtractor.CollectStepV4(_metaSb.ToString());
-                EnvControl.LastStepMs = (Time.realtimeSinceStartup - _wallStart) * 1000f;
-                cb(json);
             }
             if (wallTimeout && log != null)
                 log.LogWarning("[OC2Bridge v4] STEP_SKILL_2P hit 6s wall-clock safety timeout");

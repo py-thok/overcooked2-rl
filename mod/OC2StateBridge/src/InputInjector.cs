@@ -200,36 +200,6 @@ namespace OC2StateBridge
             }
         }
 
-        public static void ApplyAction(string json)
-        {
-            if (NeedsRehook()) EnsureHooked(null, true);
-            Dictionary<string, object> d = JsonParser.ParseObject(json);
-            if (d == null) return;
-
-            int player = d.ContainsKey("player") ? Convert.ToInt32(d["player"]) : 0;
-            if (player < 0 || player >= _slots.Count) return;
-            Slot slot = _slots[player];
-            if (_driveMode && slot.Controls != null && slot.Controls.enabled && !slot.Controls.GetDirectlyUnderPlayerControl())
-            {
-                slot.Controls.SetDirectlyUnderPlayerControl(true);
-            }
-
-            if (d.ContainsKey("move"))
-            {
-                List<object> mv = d["move"] as List<object>;
-                if (mv != null && mv.Count >= 2)
-                {
-                    float x = Convert.ToSingle(mv[0]);
-                    float y = Convert.ToSingle(mv[1]);
-                    if (slot.NetMoveX != null) slot.NetMoveX.SetValue(x); else slot.MoveX.Value = x;
-                    if (slot.NetMoveY != null) slot.NetMoveY.SetValue(y); else slot.MoveY.Value = y;
-                }
-            }
-            if (d.ContainsKey("pickup")) SetButton(slot, 0, Convert.ToBoolean(d["pickup"]));
-            if (d.ContainsKey("use")) SetButton(slot, 1, Convert.ToBoolean(d["use"]));
-            if (d.ContainsKey("dash")) SetButton(slot, 2, Convert.ToBoolean(d["dash"]));
-        }
-
         /// <summary>Zero-allocation fast action apply (auto-rehooks if scene changed).</summary>
         public static void ApplyFast(int player, float mx, float my, bool pickup, bool use, bool dash)
         {

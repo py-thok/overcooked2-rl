@@ -20,7 +20,6 @@ import torch.nn.functional as F
 
 from oc2_rl.real_native.native_obs import (
     D_ENT,
-    D_ENT_V414,
     D_GLOB,
     EGO_GRID_C,
     MAX_ACTIONS,

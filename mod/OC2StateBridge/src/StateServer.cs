@@ -10,7 +10,7 @@ using BepInEx.Logging;
 namespace OC2StateBridge
 {
     /// <summary>
-    /// Low-latency TCP bridge server (v4: adds GET_STATUS, GET_V4, STEP_SKILL_2P, SETUP_2P,
+    /// Low-latency TCP bridge server (v4: GET_STATUS, GET_LEVELINFO_FRESH, STEP_SKILL_2P, SETUP_2P,
     /// and thread-safe activity timestamp for background deadlock/idle watchdog).
     /// </summary>
     public class StateServer
@@ -42,9 +42,6 @@ namespace OC2StateBridge
         private char[] _stateCharBuf = new char[32768];
         private byte[] _latestStateBytes = new byte[65536];
         private int _latestStateLen = 0;
-        private string _latestState = "{}";
-        private string _latestStations = "{}";
-        private string _latestLevelInfo = "{}";
 
         private readonly object _actionLock = new object();
         private readonly Queue<string> _pendingActions = new Queue<string>();
@@ -163,15 +160,6 @@ namespace OC2StateBridge
             try { if (_listener != null) _listener.Stop(); } catch { }
         }
 
-        public void PublishState(string json)
-        {
-            lock (_stateLock)
-            {
-                _latestState = json;
-                _latestStateLen = 0;
-            }
-        }
-
         /// <summary>
         /// Zero-string UTF-8 snapshot publish + completion directly from StateExtractor's reusable StringBuilder
         /// (eliminates ~30KB/step leaked UTF-16 string allocation under GC_DONT_GC=1).
@@ -197,7 +185,6 @@ namespace OC2StateBridge
         private void WriteLatestStateFast(NetworkStream stream, UTF8Encoding enc, ref byte[] txBuf)
         {
             int n;
-            string fallback = null;
             lock (_stateLock)
             {
                 n = _latestStateLen;
@@ -206,10 +193,6 @@ namespace OC2StateBridge
                     if (txBuf.Length < n) txBuf = new byte[Math.Max(n, txBuf.Length * 2)];
                     Buffer.BlockCopy(_latestStateBytes, 0, txBuf, 0, n);
                 }
-                else
-                {
-                    fallback = _latestState;
-                }
             }
             if (n > 0)
             {
@@ -217,18 +200,8 @@ namespace OC2StateBridge
             }
             else
             {
-                WriteLineFast(stream, enc, fallback, ref txBuf);
+                WriteLineFast(stream, enc, "{}", ref txBuf);
             }
-        }
-
-        public void PublishStations(string json)
-        {
-            lock (_stateLock) { _latestStations = json; }
-        }
-
-        public void PublishLevelInfo(string json)
-        {
-            lock (_stateLock) { _latestLevelInfo = json; }
         }
 
         public void DrainSync(Action<SyncRequest> handle)
@@ -357,24 +330,7 @@ namespace OC2StateBridge
                     {
                         Interlocked.Exchange(ref _lastCommandTicks, DateTime.UtcNow.Ticks);
 
-                        if (line == "GET")
-                        {
-                            WriteLatestStateFast(stream, enc, ref txBuf);
-                        }
-                        else if (line == "STATIONS")
-                        {
-                            string stations;
-                            lock (_stateLock) { stations = _latestStations; }
-                            WriteLineFast(stream, enc, stations, ref txBuf);
-                        }
-                        else if (line == "LEVELINFO")
-                        {
-                            string info;
-                            lock (_stateLock) { info = _latestLevelInfo; }
-                            WriteLineFast(stream, enc, info, ref txBuf);
-                        }
-                        else if (line == "GET_STATUS" || line == "GET_V4" || line == "GET_FRESH" || line == "GET_LEVELINFO_FRESH"
-                                 || line.StartsWith("STEP_SYNC ") || line.StartsWith("STEP_2P ")
+                        if (line == "GET_STATUS" || line == "GET_LEVELINFO_FRESH"
                                  || line.StartsWith("STEP_SKILL_2P ")
                                  || line.StartsWith("REC_START ") || line == "REC_FRAME" || line == "REC_STOP"
                                  || line.StartsWith("SCREENSHOT "))
@@ -403,18 +359,13 @@ namespace OC2StateBridge
                             EnqueueAction("@" + line);
                             WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
-                        else if (line.StartsWith("ACTION "))
-                        {
-                            EnqueueAction(line.Substring(7));
-                            WriteLineFast(stream, enc, "OK", ref txBuf);
-                        }
                         else if (line == "RESET" || line == "ENGAGE" || line == "SETUP_2P")
                         {
                             EnqueueAction("@" + line);
                             WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line.StartsWith("TIMESCALE ") || line.StartsWith("LOADLEVEL ")
-                                 || line.StartsWith("SETPOS ") || line.StartsWith("MODE "))
+                                 || line.StartsWith("MODE "))
                         {
                             EnqueueAction("@" + line);
                             WriteLineFast(stream, enc, "OK", ref txBuf);

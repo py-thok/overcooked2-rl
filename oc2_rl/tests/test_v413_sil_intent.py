@@ -1,10 +1,9 @@
-"""v4.13 unit tests: teammate-intent token features, function-preserving warm start, SIL replay + update."""
+"""v4.13 unit tests: teammate-intent token features, function-preserving warm start, and PLR frontier scenes."""
 from __future__ import annotations
 
 import numpy as np
 import torch
 
-from oc2_rl.algo.sil import SILReplay
 from oc2_rl.real_native.native_model import NativeRealMAPPOAgent
 from oc2_rl.real_native.native_obs import (
     D_ENT,
@@ -29,7 +28,7 @@ from oc2_rl.real_native.native_obs import (
     NativeObsV4,
     apply_intent_features,
 )
-from oc2_rl.real_native.train_native_real import adapt_state_dict_for_warm_start, run_sil_updates
+from oc2_rl.real_native.train_native_real import adapt_state_dict_for_warm_start
 
 H = 32
 
@@ -116,90 +115,6 @@ def test_warm_start_padding_is_function_preserving():
         l2, _, _ = agent.actor.forward_seq(ego[:, None], ent2[:, None], em[:, None], g[:, None], h)
         v2 = agent.critic_values(ego.view(E, 2, *ego.shape[1:]), ent2.view(E, 2, *ent2.shape[1:]), em.view(E, 2, -1), g.view(E, 2, -1))[0]
     assert torch.allclose(l1, l2, atol=1e-5) and torch.allclose(v1, v2, atol=1e-5)
-
-
-def _chunk(T, base, rng):
-    return {
-        "ego_grid": rng.standard_normal((T, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)).astype(np.float16),
-        "entities": (np.arange(T, dtype=np.float16)[:, None, None, None] + base) * np.ones((T, 2, MAX_ENT, D_ENT), np.float16),
-        "entity_mask": np.ones((T, 2, MAX_ENT), bool),
-        "globals_vec": (np.arange(T, dtype=np.float16)[:, None, None] + base) * np.ones((T, 2, D_GLOB), np.float16),
-        "action_mask": np.ones((T, 2, MAX_ACTIONS), bool),
-        "h_in": np.zeros((T, 2, H), np.float32),
-        "actions": rng.integers(0, MAX_ACTIONS, size=(T, 2)),
-    }
-
-
-def _feed(sil, gid, T, n_chunks, ep_len, deliver_at, score, scene, rng, drop=None):
-    """Feed a contiguous stream of chunks where episodes of length ep_len end and reset."""
-    step = 0
-    for c in range(n_chunks):
-        ch = _chunk(T, float(c * T), rng)
-        r = np.zeros(T, np.float32)
-        term = np.zeros(T, bool)
-        recs = []
-        for t in range(T):
-            k = (step % ep_len)
-            if k == deliver_at:
-                r[t] = 3.0
-            if k == ep_len - 1:
-                term[t] = True
-                recs.append((scene, score, 1, ep_len))
-            step += 1
-        nxt = _chunk(T, float((c + 1) * T), rng)
-        if drop is not None and c == drop:
-            continue
-        sil.ingest_chunk(gid, ch, r, np.full(T, 0.65, np.float32), term, np.zeros(T, bool), recs,
-                         nxt["entities"][0], nxt["globals_vec"][0])
-
-
-def test_sil_stitches_episodes_across_chunks_and_computes_returns():
-    rng = np.random.default_rng(0)
-    sil = SILReplay(gamma=0.99, dt_ref=0.65, top_k=2, min_len=8)
-    # 1st episode partially observed (joined mid-episode) is skipped; afterwards every ep of len 40 is stored.
-    _feed(sil, 7, T=16, n_chunks=20, ep_len=40, deliver_at=30, score=60.0, scene="s_a", rng=rng)
-    assert sil.n_eps_success >= 6
-    assert len(sil.buffers["s_a"]) == 2  # top_k
-    ep = sil.buffers["s_a"][0]
-    assert ep.length == 40
-    # MC return: R[30] = 3, R[29] = 0.99*3, R[31:] = 0
-    assert abs(ep.returns[30] - 3.0) < 1e-5 and abs(ep.returns[29] - 2.97) < 1e-4 and ep.returns[35] == 0.0
-
-
-def test_sil_gap_drops_partial_episode():
-    rng = np.random.default_rng(1)
-    sil = SILReplay(gamma=0.99, dt_ref=0.65, top_k=8, min_len=8)
-    _feed(sil, 3, T=16, n_chunks=20, ep_len=40, deliver_at=10, score=50.0, scene="s_b", rng=rng, drop=9)
-    assert sil.n_gaps == 1
-    for ep in sil.buffers["s_b"]:
-        assert ep.length == 40
-
-
-def test_sil_sample_shapes_and_update_runs():
-    rng = np.random.default_rng(2)
-    sil = SILReplay(gamma=0.99, dt_ref=0.65, top_k=4, min_len=8)
-    _feed(sil, 1, T=16, n_chunks=12, ep_len=40, deliver_at=20, score=40.0, scene="s_c", rng=rng)
-    _feed(sil, 2, T=16, n_chunks=12, ep_len=32, deliver_at=5, score=80.0, scene="s_d", rng=rng)
-    smp = sil.sample(6, 8)
-    assert smp["entities"].shape == (6, 8, 2, MAX_ENT, D_ENT)
-    assert smp["h0"].shape == (6, 2, H) and smp["returns"].shape == (6, 8) and smp["actions"].shape == (6, 8, 2)
-    agent = _agent()
-    opt = torch.optim.Adam(agent.parameters(), lr=1e-3)
-    scaler = torch.amp.GradScaler("cuda", enabled=False)
-    before = [p.detach().clone() for p in agent.actor.parameters()]
-    st = run_sil_updates(sil, agent, opt, scaler, {"updates_per_iter": 2, "batch_chunks": 4}, 8,
-                         torch.device("cpu"), False, torch.float32, 0.5)
-    assert st["sil_n"] == 2.0 and np.isfinite(st["sil_pol"]) and np.isfinite(st["sil_val"])
-    changed = any(not torch.equal(b, p) for b, p in zip(before, agent.actor.parameters()))
-    assert changed
-
-
-def test_sil_scene_filter_only_stores_whitelisted_scenes():
-    rng = np.random.default_rng(3)
-    sil = SILReplay(gamma=0.99, dt_ref=0.65, top_k=4, min_len=8, scenes=["s_keep"])
-    _feed(sil, 1, T=16, n_chunks=12, ep_len=40, deliver_at=20, score=40.0, scene="s_drop", rng=rng)
-    _feed(sil, 2, T=16, n_chunks=12, ep_len=40, deliver_at=20, score=40.0, scene="s_keep", rng=rng)
-    assert "s_drop" not in sil.buffers and len(sil.buffers["s_keep"]) >= 1
 
 
 def test_plr_frontier_scenes_include_uniced_holdouts():

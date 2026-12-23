@@ -46,7 +46,6 @@ class RealCampaignPLR:
     def __init__(
         self,
         tiers: Optional[List[List[str]]] = None,
-        unlock_threshold: float = 40.0,
         ema_alpha: float = 0.15,
         staleness_coef: float = 0.12,
         mastered_ema: float = 120.0,
@@ -59,7 +58,6 @@ class RealCampaignPLR:
         step_normalize: bool = True,
     ):
         self.tiers = tiers or REAL_CAMPAIGN_TIERS
-        self.unlock_threshold = float(unlock_threshold)  # kept for config/back-compat (score-based, informational)
         self.ema_alpha = float(ema_alpha)
         self.staleness_coef = float(staleness_coef)
         self.mastered_ema = float(mastered_ema)

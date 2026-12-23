@@ -414,7 +414,6 @@ class NativeObsBuilderV4:
         self.d_ent = ent_dim_for_version(self.obs_version)
         self.scene = str(levelinfo_json.get("scene") or (fallback_stations_json or {}).get("scene") or "unknown")
         self.time_limit = max(float(levelinfo_json.get("time_limit", 180.0) or 180.0), 1.0)
-        self.recipes_before_timer = int(levelinfo_json.get("recipes_before_timer_starts", 0) or 0)
 
         self.recipe_specs: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = {}
         raw_ings: set[str] = set()

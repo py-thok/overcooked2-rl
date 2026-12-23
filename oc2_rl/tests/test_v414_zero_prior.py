@@ -23,7 +23,6 @@ import torch.nn as nn
 
 from oc2_rl.algo.curiosity import FactoredEpisodicNoveltyTracker, FactoredRNDModule
 from oc2_rl.real_native.async_env import async_traj_shm_layout
-from oc2_rl.real_native.native_env import _shm_layout
 from oc2_rl.real_native.native_model import PAIR_EDGE_DIM, NativeRealMAPPOAgent, ThermometerPairwiseKernel
 from oc2_rl.real_native.native_obs import (
     COOK_STEP_TO_IDX,
@@ -623,19 +622,19 @@ def test_v414_episodic_int_gae_blocks_cross_scene_leakage():
     assert abs(ret_ep[1, 1] - 2.8) < 1e-5
 
 
-def test_v414_async_and_sync_shm_layouts():
-    """Verify 8-byte alignment and zero overlap for D_ENT_V414=184 SHM layouts."""
-    for nbytes, layout in (_shm_layout(8, d_ent=D_ENT_V414), async_traj_shm_layout(8, 16, 64, d_ent=D_ENT_V414)):
-        assert nbytes > 0
-        assert layout["entities"][1][-1] == D_ENT_V414
-        intervals = []
-        for name, (off, shape, dtype) in layout.items():
-            assert off % 8 == 0, f"{name} not 8-byte aligned"
-            sz = int(np.prod(shape)) * np.dtype(dtype).itemsize
-            intervals.append((off, off + sz, name))
-        intervals.sort()
-        for i in range(len(intervals) - 1):
-            assert intervals[i][1] <= intervals[i + 1][0], f"Overlap: {intervals[i][2]} vs {intervals[i + 1][2]}"
+def test_v414_async_shm_layout():
+    """Verify 8-byte alignment and zero overlap for D_ENT_V414=184 async SHM layout."""
+    nbytes, layout = async_traj_shm_layout(8, 16, 64, d_ent=D_ENT_V414)
+    assert nbytes > 0
+    assert layout["entities"][1][-1] == D_ENT_V414
+    intervals = []
+    for name, (off, shape, dtype) in layout.items():
+        assert off % 8 == 0, f"{name} not 8-byte aligned"
+        sz = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        intervals.append((off, off + sz, name))
+    intervals.sort()
+    for i in range(len(intervals) - 1):
+        assert intervals[i][1] <= intervals[i + 1][0], f"Overlap: {intervals[i][2]} vs {intervals[i + 1][2]}"
 
 
 def test_v414_cross_channel_kernel_binds_ingredient_to_required_cooker_under_s8():

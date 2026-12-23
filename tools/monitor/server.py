@@ -29,18 +29,11 @@ SCENE_RE = re.compile(
     r"(?:succ=\s*([\d.]+)\s+)?(?:dEMA=\s*(-?[\d.]+)\s+)?del=\s*([\d.]+)\(\s*(\d+)ep\)"
 )
 FIELDS = {
-    "hobPot": re.compile(r"hobPot=\s*([\d.]+)%"),
-    "ckd": re.compile(r"ckd=\s*([\d.]+)%"),
-    "cPl": re.compile(r"cPl=\s*([\d.]+)%"),
-    "pl2": re.compile(r"pl2=\s*([\d.]+)%"),
-    "pl3": re.compile(r"pl3=\s*([\d.]+)%"),
-    "plat": re.compile(r"plat=\s*([\d.]+)%"),
     "stl": re.compile(r"stl=\s*([\d.]+)%"),
     "fall": re.compile(r"fall=\s*(\d+)"),
     "incap": re.compile(r"incap=\s*([\d.]+)%"),
     "cd": re.compile(r"cd=\s*([\d.]+)%"),
     "dt": re.compile(r"dt=\s*([\d.]+)s"),
-    "b_int": re.compile(r"b_int=\s*([\d.]+)"),
 }
 
 
@@ -150,7 +143,7 @@ def load_stitched_metrics(latest_path):
     return ("\n".join(by_upd[u] for u in order) + "\n").encode("utf-8")
 
 
-def stitched_audits(latest_metrics_path, max_audits=60, active_run_dir=None):
+def stitched_audits(latest_metrics_path, max_audits=400, active_run_dir=None):
     """Merge [Scene Audit] blocks across all logs belonging to the current resume chain."""
     chain = metrics_chain(latest_metrics_path) if (latest_metrics_path and os.path.isfile(latest_metrics_path)) else []
     min_mtime = 0.0
@@ -182,7 +175,7 @@ def stitched_audits(latest_metrics_path, max_audits=60, active_run_dir=None):
     last_idx = len(logs) - 1
     for idx, lp in enumerate(logs):
         try:
-            auds = parse_audits(lp, max_audits=200)
+            auds = parse_audits(lp, max_audits=400)
         except OSError:
             continue
         if not auds:
@@ -204,7 +197,7 @@ def stitched_audits(latest_metrics_path, max_audits=60, active_run_dir=None):
     return latest_name, audits
 
 
-def tail_text(path, max_bytes=4_000_000):
+def tail_text(path, max_bytes=12_000_000):
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
@@ -366,11 +359,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 def _build_sa():
                     log_name, audits = stitched_audits(mpath, active_run_dir=rdir)
                     run_name = os.path.basename(rdir) if rdir else None
-                    booting = bool(rdir and not os.path.isfile(mpath))
                     payload = {
                         "run": run_name,
                         "log": log_name,
-                        "booting": booting,
                         "audits": audits,
                         "total_steps": read_total_steps(mpath) if rdir else None,
                     }

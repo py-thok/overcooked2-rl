@@ -423,11 +423,9 @@ def _async_shard_main(
             min_pol_ver = 1 << 30
             chunk_scene_counts: Dict[str, int] = {}
             chunk_stalled = 0
-            chunk_moving = 0
             chunk_falls = 0
             chunk_incap = 0
             chunk_cdmask = 0
-            t_chunk0 = time.monotonic()
 
             for t in range(T):
                 if stop_evt.is_set():
@@ -462,8 +460,6 @@ def _async_shard_main(
                     for st_s in info.get("skill_statuses") or ():
                         if st_s == "stalled":
                             chunk_stalled += 1
-                        elif st_s == "moving":
-                            chunk_moving += 1
                     if info.get("fell"):
                         chunk_falls += 1
                     if any(info.get("incap") or ()):
@@ -536,11 +532,10 @@ def _async_shard_main(
             _write_last_obs(cur_slot, obs_pair)
             if env._proc is not None:
                 env_rss_mb[loc_i] = _read_rss_mb(env._proc.pid)
-            chunk_wall = time.monotonic() - t_chunk0
 
             # Deliver finished T-step trajectory to Learner and acquire next free slot!
             dom_scene = max(chunk_scene_counts.items(), key=lambda kv: kv[1])[0] if chunk_scene_counts else (env._current_scene or "")
-            chunk_diag = (dom_scene, int(chunk_stalled), int(chunk_moving), int(chunk_falls), int(chunk_incap), float(chunk_cdmask))
+            chunk_diag = (dom_scene, int(chunk_stalled), int(chunk_falls), int(chunk_incap), float(chunk_cdmask))
             slot_events[loc_i].clear()
             with send_lock:
                 if stop_evt.is_set():
@@ -554,7 +549,6 @@ def _async_shard_main(
                         int(min_pol_ver),
                         ep_records,
                         float(sum(env_rss_mb)),
-                        float(chunk_wall),
                         chunk_diag,
                     )
                 )
@@ -697,7 +691,6 @@ class AsyncNativeV4Pool:
         self._conns: List[Any] = []
         self._conn_locks: List[threading.Lock] = []
         self._procs: List[Any] = []
-        self._slices: List[Tuple[int, int]] = []
         total_ports = max(self.num_envs * 2, int(port_max) - int(base_port) + 1)
         port_stride = max(4, total_ports // self.num_shards)
 
@@ -714,7 +707,6 @@ class AsyncNativeV4Pool:
             cnt = (rem_envs + rem_shards - 1) // rem_shards
             s0, s1 = cursor, cursor + cnt
             cursor = s1
-            self._slices.append((s0, s1))
 
             p_min = int(base_port) + s_idx * port_stride
             p_max = int(port_max) if (s_idx == self.num_shards - 1) else (p_min + port_stride - 1)
@@ -992,10 +984,10 @@ class AsyncNativeV4Pool:
                                 self._run_infer_batch(pending_infer)
                                 pending_infer.clear()
                         elif tag == "TRAJ_READY":
-                            _, loc_i, g_i, slot_id, min_pv, ep_recs, shard_rss, chunk_wall, chunk_diag = msg
-                            dom_scene, c_stl, c_mov, c_fall = chunk_diag[:4]
-                            c_incap = int(chunk_diag[4]) if len(chunk_diag) > 4 else 0
-                            c_cdm = float(chunk_diag[5]) if len(chunk_diag) > 5 else 0.0
+                            _, loc_i, g_i, slot_id, min_pv, ep_recs, shard_rss, chunk_diag = msg
+                            dom_scene, c_stl, c_fall = chunk_diag[:3]
+                            c_incap = int(chunk_diag[3]) if len(chunk_diag) > 3 else 0
+                            c_cdm = float(chunk_diag[4]) if len(chunk_diag) > 4 else 0.0
                             self._shard_rss_mb[s_idx] = float(shard_rss)
                             self.ready_trajs.put(
                                 {
@@ -1003,10 +995,8 @@ class AsyncNativeV4Pool:
                                     "slot_id": int(slot_id),
                                     "min_pol_ver": int(min_pv),
                                     "ep_records": ep_recs,
-                                    "chunk_wall": float(chunk_wall),
                                     "scene": str(dom_scene),
                                     "stalled": int(c_stl),
-                                    "moving": int(c_mov),
                                     "falls": int(c_fall),
                                     "incap": c_incap,
                                     "cdmask": c_cdm,

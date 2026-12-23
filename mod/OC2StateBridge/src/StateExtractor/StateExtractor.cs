@@ -104,13 +104,6 @@ namespace OC2StateBridge
             return _levelInfoJson;
         }
 
-        /// <summary>Latest station census JSON (refreshed in Collect).</summary>
-        public static string StationsJson { get { return _stationsJson; } }
-
-        /// <summary>Latest level config / recipe graph JSON.</summary>
-        public static string LevelInfoJson { get { return _levelInfoJson; } }
-
-
         /// <summary>
         /// v4 Full Dynamic Snapshot:
         ///   - True round_active & 2P user_count
@@ -119,18 +112,7 @@ namespace OC2StateBridge
         ///   - Per-chef is_interacting / is_piloting + 9x9 Ego Live Physical Terrain Grid (zero static GridManager!)
         ///   - Optional skill_meta from SkillExecutor
         /// </summary>
-        public static string CollectStepV4(string skillMetaJson)
-        {
-            StringBuilder sb = CollectStepV4Builder(skillMetaJson, null);
-            return sb.ToString();
-        }
-
         public static StringBuilder CollectStepV4Builder(StringBuilder skillMetaSb)
-        {
-            return CollectStepV4Builder(null, skillMetaSb);
-        }
-
-        private static StringBuilder CollectStepV4Builder(string skillMetaJson, StringBuilder skillMetaSb)
         {
             float t0 = Time.realtimeSinceStartup;
             string curScene = SceneManager.GetActiveScene().name;
@@ -222,10 +204,6 @@ namespace OC2StateBridge
             {
                 _stateSb.Append(",\"skill_meta\":");
                 for (int mi = 0; mi < skillMetaSb.Length; mi++) _stateSb.Append(skillMetaSb[mi]);
-            }
-            else if (!string.IsNullOrEmpty(skillMetaJson))
-            {
-                _stateSb.Append(",\"skill_meta\":").Append(skillMetaJson);
             }
 
             w.EndObject();
@@ -564,7 +542,6 @@ namespace OC2StateBridge
             _heldIds.Clear();
             if (forceScan || _players == null || _players.Length < 2 || _players[0] == null || _players[1] == null)
             {
-                _nextPlayerScan = Time.realtimeSinceStartup + 1.0f;
                 try { _players = GameObject.FindGameObjectsWithTag("Player"); }
                 catch { _players = new GameObject[0]; }
                 Array.Sort(_players, delegate (GameObject a, GameObject b)
@@ -574,7 +551,6 @@ namespace OC2StateBridge
             }
             if (forceScan || _grid == null)
             {
-                _nextGridScan = Time.realtimeSinceStartup + 5f;
                 _grid = GridManager.GetActiveCount() > 0 ? GridManager.GetActive(0) : null;
             }
 
@@ -695,7 +671,6 @@ namespace OC2StateBridge
         {
             if (forceScan || _sinks == null)
             {
-                _nextSinkScan = Time.realtimeSinceStartup + 2f;
                 try { _sinks = UnityEngine.Object.FindObjectsOfType<ServerWashingStation>(); }
                 catch { _sinks = new ServerWashingStation[0]; }
             }

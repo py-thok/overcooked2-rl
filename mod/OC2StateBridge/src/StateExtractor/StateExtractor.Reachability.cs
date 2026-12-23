@@ -58,8 +58,6 @@ namespace OC2StateBridge
         private static readonly System.Collections.Generic.Dictionary<long, float> _reachCost = new System.Collections.Generic.Dictionary<long, float>(1024);
         private static readonly System.Collections.Generic.List<long> _reachOpen = new System.Collections.Generic.List<long>(256);
         private static readonly System.Collections.Generic.List<Vector3> _reachPathTmp = new System.Collections.Generic.List<Vector3>(128);
-        public static int LastReachCells0;
-        public static int LastReachCells1;
         public static float LastReachMs;
 
         private static long ReachKey(int gx, int gz)
@@ -377,15 +375,7 @@ namespace OC2StateBridge
                     if (!grew) break;
                 }
             }
-            LastReachCells0 = _reachCells[_reachAlias[0]].Count;
-            LastReachCells1 = _reachCells[_reachAlias[1]].Count;
             _reachValid = true;
-        }
-
-        public static bool HasTravelatorsFor(int ci)
-        {
-            if (ci < 0 || ci > 1) return false;
-            return _reachTrav[_reachAlias[ci]].Count > 0;
         }
 
         /// <summary>Chef `ci` can walk cleanly into player portal `entry` (1.35m unobstructed doorway, single source of truth with ReachFlood & StepChef).</summary>

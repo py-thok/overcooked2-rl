@@ -29,12 +29,6 @@ namespace OC2StateBridge
 
             GameObject mate = (players.Length > 1 && players[1 - idx] != null) ? players[1 - idx] : null;
             t.Elapsed += dt;
-            if (dt > 0.005f)
-            {
-                Vector3 dWorld = pgo.transform.position - t.PrevPos;
-                dWorld.y = 0f;
-                t.WorldVelXZ = (dWorld.sqrMagnitude < 6.25f) ? (dWorld / dt) : Vector3.zero;
-            }
 
             // Chef fell off the kitchen (chasm / void / river) and is waiting for the native respawn:
             // release all inputs and become a passive WAIT WITHOUT early-stopping (otherwise every macro step
@@ -65,7 +59,7 @@ namespace OC2StateBridge
                 float mz = mag > 1e-4f ? (t.RawDz / mag) : 0f;
                 // When walking on foot (NOT piloting a moving platform/cannon), enforce the exact same pure-geometry
                 // cliff guard, momentum brake, and scaled travelator feedforward as NavigateToward!
-                bool isPiloting = (pc != null && !pc.enabled && !StateExtractor.IsChefTeleporting(pgo) && !StateExtractor.IsChefIncapacitated(pgo));
+                bool isPiloting = (pc != null && !pc.enabled && !StateExtractor.IsChefTeleporting(pgo));
                 if (!isPiloting)
                 {
                     if (mag > 1e-4f)

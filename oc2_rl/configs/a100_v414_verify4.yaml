@@ -35,16 +35,13 @@ env:
   max_skill_dt: 1.8
   skill_timescale: 2.0
   async_mode: true
-  use_subproc: true
   num_proc_shards: 12
   max_batch_wait_ms: 3.0
   max_steps: 2500
   d4_augment: true
   max_rss_mb: 1650.0
   episodes_per_scene: 1
-  pin_cores: false
   fake_nprocs: 2
-  stagger_episodes: true
   scenes:
     - s_sushi_1_4
     - s_balloon_2_2
@@ -84,7 +81,6 @@ curiosity:
   w_topo: 1.0
   feat_dim: 128
   rnd_lr: 0.0003
-  min_rms: 0.25
   int_coef_start: 0.25
   int_coef_end: 0.04
   rnd_update_proportion: 0.25
@@ -102,6 +98,3 @@ plr:
   step_normalize: true
   custom_tiers:
     - [s_sushi_1_4, s_balloon_2_2, s_balloon_6_4, MovingPlatform2]
-
-sil:
-  enabled: false

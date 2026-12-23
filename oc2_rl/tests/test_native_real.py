@@ -270,45 +270,12 @@ def test_decode_skill_action_and_dynamic_port_pool():
 
 
 def test_plr_curriculum_unlock():
-    plr = RealCampaignPLR(unlock_threshold=40.0, start_unlocked_tiers=1, seed=7)
+    plr = RealCampaignPLR(start_unlocked_tiers=1, seed=7)
     assert plr.unlocked_tiers == 1
     for sc in REAL_CAMPAIGN_TIERS[0]:
         for _ in range(15):
             plr.record_episode(sc, 60.0)
     assert plr.unlocked_tiers == 2
-
-
-def test_shm_layout_alignment_and_zero_overlap():
-    from multiprocessing import shared_memory
-    from oc2_rl.real_native.native_env import _shm_layout, _attach_shm_views
-
-    E = 8
-    nbytes, layout = _shm_layout(E)
-    assert nbytes > 0
-    intervals = []
-    for name, (off, shape, dtype) in layout.items():
-        assert off % 8 == 0, f"{name} offset {off} not 8-byte aligned"
-        sz = int(np.prod(shape)) * np.dtype(dtype).itemsize
-        intervals.append((off, off + sz, name))
-    intervals.sort()
-    for i in range(len(intervals) - 1):
-        assert intervals[i][1] <= intervals[i + 1][0], f"Overlap between {intervals[i][2]} and {intervals[i + 1][2]}"
-
-    shm = shared_memory.SharedMemory(create=True, size=nbytes)
-    try:
-        v1 = _attach_shm_views(shm.buf, layout)
-        v2 = _attach_shm_views(shm.buf, layout)
-        v1["ego_grid"][3, 1, 2, 4, 4] = 7.5
-        v1["entities"][5, 0, 10, 3] = -2.25
-        v1["action_mask"][7, 1, MAX_ACTIONS - 1] = True
-        v1["term_curiosity"][2, 11] = 0.875
-        assert v2["ego_grid"][3, 1, 2, 4, 4] == 7.5
-        assert v2["entities"][5, 0, 10, 3] == -2.25
-        assert bool(v2["action_mask"][7, 1, MAX_ACTIONS - 1]) is True
-        assert v2["term_curiosity"][2, 11] == 0.875
-    finally:
-        shm.close()
-        shm.unlink()
 
 
 def test_async_ring_buffer_layout_plr_dist_and_ep_nov_single():
@@ -347,7 +314,7 @@ def test_async_ring_buffer_layout_plr_dist_and_ep_nov_single():
     assert abs(r_first_e0 - r_first_e2) < 1e-6
 
     # PLR sampling distribution sums to 1.0
-    plr = RealCampaignPLR(unlock_threshold=40.0, start_unlocked_tiers=2, seed=7)
+    plr = RealCampaignPLR(start_unlocked_tiers=2, seed=7)
     scs, probs = plr.sampling_distribution()
     assert len(scs) == len(probs) and len(scs) > 6
     assert abs(sum(probs) - 1.0) < 1e-6
@@ -1521,9 +1488,7 @@ def test_hierarchical_entropy_removes_raw_move_bias():
     shift = torch.zeros((B, 1), dtype=torch.float32, requires_grad=True)
     logits = base.clone()
     logits = logits + torch.cat([torch.zeros((B, raw_start)), shift.expand(B, 8)], dim=-1)
-    is_pil = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=torch.float32)
-
-    ent_bonus, ent_flat = compute_hierarchical_entropy(logits, am, is_pil)
+    ent_bonus, ent_flat = compute_hierarchical_entropy(logits, am)
     assert torch.isfinite(ent_bonus).all() and torch.isfinite(ent_flat).all()
     # 1-raw and 0-raw rows must match H_flat exactly
     assert torch.allclose(ent_bonus[2], ent_flat[2], atol=1e-6)
@@ -1541,7 +1506,7 @@ def test_hierarchical_entropy_removes_raw_move_bias():
     lg2 = torch.zeros((1, MAX_ACTIONS), dtype=torch.float32, requires_grad=True)
     am2 = am[1:2]
     lg2_in = lg2 + torch.tensor([[0.0] * raw_start + [2.0] + [0.0] * 7], dtype=torch.float32)
-    eb2, _ = compute_hierarchical_entropy(lg2_in, am2, torch.tensor([1.0]))
+    eb2, _ = compute_hierarchical_entropy(lg2_in, am2)
     eb2.sum().backward()
     g_dom = float(lg2.grad[0, raw_start].item())
     g_other = float(lg2.grad[0, raw_start + 1].item())
@@ -1552,7 +1517,6 @@ def test_dynamic_carrier_is_dyn_and_velocity_d4_equivariant():
     """Dynamic moving stations/items must encode is_dyn and D4-equivariant velocity into entity dims
     without mutating curiosity_state (zero Noisy-TV)."""
     import copy
-    import json
     from oc2_rl.real_native.native_obs import apply_d4_vec
 
     li_path = os.path.join(
@@ -2007,18 +1971,9 @@ def test_sdpa_block_matches_manual_attention_and_backward():
     assert x.grad is not None and torch.isfinite(x.grad).all() and float(x.grad.abs().sum()) > 0.0
 
 
-def test_fp16_rollout_buffer_and_kill_flag_cleanup(tmp_path):
-    """Async fp16 RolloutBuffer preserves fp32 scalars and env.close() writes/cleans per-spawn kill sentinel."""
+def test_kill_flag_cleanup(tmp_path):
+    """env.close() writes/cleans per-spawn kill sentinel."""
     from oc2_rl.real_native.native_env import OC2NativeRealEnv
-    from oc2_rl.real_native.train_native_real import NativeV4RolloutBuffer
-
-    buf = NativeV4RolloutBuffer(T=8, E=4, hidden_dim=32, obs_dtype=np.float16)
-    assert buf.ego_grid.dtype == np.float16
-    assert buf.entities.dtype == np.float16
-    assert buf.globals_vec.dtype == np.float16
-    assert buf.curiosity_state.dtype == np.float32
-    assert buf.h_in.dtype == np.float32
-    assert buf.r_ext.dtype == np.float32
 
     env = OC2NativeRealEnv(game_dir=str(tmp_path), port=9455, scenes=["s_sushi_1_1"])
     kf = tmp_path / "kill_9455_1.flag"

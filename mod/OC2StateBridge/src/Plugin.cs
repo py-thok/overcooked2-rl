@@ -15,7 +15,6 @@ namespace OC2StateBridge
     public class Plugin : BaseUnityPlugin
     {
         private StateServer _server;
-        private float _nextPassiveCollect;
         private float _maxIdleSec = 300f;
         private float _watchdogSec = 45f;
         private long _lastMainTickTicks = DateTime.UtcNow.Ticks;
@@ -155,20 +154,6 @@ namespace OC2StateBridge
             EnvControl.MaintainHeadless();
             EnvControl.TickIntroSkip(Logger);
             SkillExecutor.Tick(Logger);
-            EnvControl.TickLockstep(Logger);
-
-            if (!EnvControl.IsStepping && !EnvControl.IsPaused && !EnvControl.AutoSkipIntro && _server.HasClient
-                && Time.realtimeSinceStartup >= _nextPassiveCollect)
-            {
-                string curScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
-                if (!string.IsNullOrEmpty(curScene) && curScene != "Loading" && curScene != "Boot"
-                    && curScene != "Ident" && curScene != "StartScreen")
-                {
-                    _nextPassiveCollect = Time.realtimeSinceStartup + 0.10f;
-                    string json = StateExtractor.Collect(false, false);
-                    _server.PublishState(json);
-                }
-            }
 
             if (!EnvControl.AutoSkipIntro && !EnvControl.IsSceneLoading())
             {
@@ -214,22 +199,7 @@ namespace OC2StateBridge
             else if (req.Command == "GET_LEVELINFO_FRESH")
             {
                 string li = StateExtractor.CollectLevelInfoSafe();
-                _server.PublishLevelInfo(li);
                 req.Complete(li);
-            }
-            else if (req.Command == "GET_V4")
-            {
-                InputInjector.ForceRehook(Logger);
-                System.Text.StringBuilder sb = StateExtractor.CollectStepV4Builder(null);
-                _server.CompleteStateFromBuilder(req, sb);
-            }
-            else if (req.Command == "GET_FRESH")
-            {
-                string json = StateExtractor.Collect(true);
-                _server.PublishState(json);
-                _server.PublishStations(StateExtractor.StationsJson);
-                _server.PublishLevelInfo(StateExtractor.LevelInfoJson);
-                req.Complete(json);
             }
             else if (req.Command.StartsWith("STEP_SKILL_2P "))
             {
@@ -238,45 +208,6 @@ namespace OC2StateBridge
                 float dx0, dz0, dx1, dz1, maxDt;
                 ParseSkillStep2P(req.Command, out op0, out tid0, out dx0, out dz0, out op1, out tid1, out dx1, out dz1, out maxDt);
                 SkillExecutor.StartSkillStepBuilder(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, req, _server, Logger);
-            }
-            else if (req.Command.StartsWith("STEP_SYNC "))
-            {
-                float dt = 0.2f;
-                float.TryParse(req.Command.Substring(10).Trim(),
-                    System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out dt);
-                EnvControl.StartLockstep(dt, delegate (string json)
-                {
-                    _server.PublishState(json);
-                    req.Complete(json);
-                });
-            }
-            else if (req.Command.StartsWith("STEP_2P "))
-            {
-                string[] parts = req.Command.Substring(8).Trim().Split(' ');
-                float dt = 0.2f;
-                if (parts.Length >= 11)
-                {
-                    var inv = System.Globalization.CultureInfo.InvariantCulture;
-                    float mx0 = float.Parse(parts[0], inv);
-                    float my0 = float.Parse(parts[1], inv);
-                    bool p0 = parts[2] == "1";
-                    bool u0 = parts[3] == "1";
-                    bool d0 = parts[4] == "1";
-                    float mx1 = float.Parse(parts[5], inv);
-                    float my1 = float.Parse(parts[6], inv);
-                    bool p1 = parts[7] == "1";
-                    bool u1 = parts[8] == "1";
-                    bool d1 = parts[9] == "1";
-                    dt = float.Parse(parts[10], inv);
-                    InputInjector.ApplyFast(0, mx0, my0, p0, u0, d0);
-                    InputInjector.ApplyFast(1, mx1, my1, p1, u1, d1);
-                }
-                EnvControl.StartLockstep(dt, delegate (string json)
-                {
-                    _server.PublishState(json);
-                    req.Complete(json);
-                });
             }
             else if (req.Command.StartsWith("REC_START "))
             {
@@ -406,23 +337,6 @@ namespace OC2StateBridge
             else if (cmd.StartsWith("@MODE "))
             {
                 InputInjector.SetMode(cmd.Substring(6).Trim() == "drive", Logger);
-            }
-            else if (cmd.StartsWith("@SETPOS "))
-            {
-                string[] parts = cmd.Substring(8).Split(' ');
-                if (parts.Length == 4)
-                {
-                    int p = int.Parse(parts[0]);
-                    Vector3 pos = new Vector3(
-                        float.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
-                        float.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture),
-                        float.Parse(parts[3], System.Globalization.CultureInfo.InvariantCulture));
-                    EnvControl.SetPlayerPos(p, pos, Logger);
-                }
-            }
-            else
-            {
-                InputInjector.ApplyAction(cmd);
             }
         }
 
