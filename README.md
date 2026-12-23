@@ -42,7 +42,7 @@ flowchart LR
 
 ## Highlights
 
-- **Real game engine**: Runs on the actual Unity binary with original physics, fires, moving platforms, conveyors, portals, and game score.
+- **Real game engine**: Runs on the actual Unity binary with original physics, fires, moving platforms, conveyors, portals, and game score. **To the best of our knowledge, no prior reinforcement learning work runs directly inside the original Overcooked! 2 game.**
 - **True 2P co-op**: Controls both chefs in a local co-op session, with independent per-chef skill execution and live replanning.
 - **Live decision HUD**: Evaluation tools render real-time action probabilities, logits, and value curves alongside gameplay.
 
