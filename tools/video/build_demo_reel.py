@@ -93,6 +93,24 @@ CLIPS = [
         preview=6.6,
         save=True,
     ),
+    dict(
+        slug="city_h5",
+        src=ROOT / "runs/video/v414_new1_60m/v414_new1_60m_s_city_h5_hud.mp4",
+        ss=32.0,
+        dur=12.0,
+        label="City H5   ·   Final +257   ·   4 orders",
+        preview=10.2,
+        save=True,
+    ),
+    dict(
+        slug="wizard_3_2",
+        src=ROOT / "runs/video/v414_new1_60m/v414_new1_60m_s_wizard_3_2_hud.mp4",
+        ss=68.0,
+        dur=11.0,
+        label="Wizard 3-2   ·   Final +193   ·   2 orders",
+        preview=4.8,
+        save=True,
+    ),
 ]
 
 PREVIEW_LEN = 1.8

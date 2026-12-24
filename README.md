@@ -72,11 +72,12 @@ python -m pytest oc2_rl/tests -q
 
 ### Train
 
-Preset configs are in [`oc2_rl/configs/`](oc2_rl/configs/):
+Copy the example config [`oc2_rl/configs/example.yaml`](oc2_rl/configs/example.yaml) to a local file (other files in `oc2_rl/configs/` are git-ignored) and edit `env.game_dir` / `env.scenes`:
 
 ```bash
+cp oc2_rl/configs/example.yaml oc2_rl/configs/local.yaml
 python -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/<config>.yaml
+  --config oc2_rl/configs/local.yaml
 ```
 
 Stop a run cleanly and save a final checkpoint:

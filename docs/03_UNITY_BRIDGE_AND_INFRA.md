@@ -104,7 +104,7 @@
 
 ## 3. 异步双卡系统配置与资源画像
 
-当前全战役 72 路高吞吐生产配置（`oc2_rl/configs/a100_native_v414_all43.yaml`：`18 OS 分片 × 4 独立 Unity 线程`，`T = 96`，`B_TRAJ = 64`，`n_slots = 160`，`max_skill_dt = 1.8s`，`max_rss_mb = 1750`）：
+当前全战役 72 路高吞吐参考配置（模板见 `oc2_rl/configs/example.yaml`：`18 OS 分片 × 4 独立 Unity 线程`，`T = 96`，`B_TRAJ = 64`，`n_slots = 160`，`max_skill_dt = 1.8s`，`max_rss_mb = 1750`）：
 
 | 维度 | 当前 72 路标准规格 / 稳态区间 |
 | :--- | :--- |
@@ -143,16 +143,17 @@ python -m oc2_rl.real_native.eval_native_real `
 ### 4.2 A100 训练与运维（Linux）
 
 ```bash
-# 1. 启动训练（按需选择 verify4 / all43 配置）
+# 1. 复制示例配置并按需调整（实际配置已被 .gitignore 忽略）
 cd ~/overcooked-agent
+cp oc2_rl/configs/example.yaml oc2_rl/configs/local.yaml
 nohup setsid .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/a100_v414_verify4.yaml \
-  > logs/v414_verify4.log 2>&1 < /dev/null &
+  --config oc2_rl/configs/local.yaml \
+  > logs/v414_run.log 2>&1 < /dev/null &
 
-# 2. 断点续训（all43_cont40m 已配置 resume_ckpt 与 reset_unlocked_on_resume=false）
+# 2. 断点续训（在 local.yaml 中设置 resume_ckpt 与 reset_unlocked_on_resume=false）
 nohup setsid .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/a100_native_v414_all43_cont40m.yaml \
-  > logs/native_v414_all43_cont40m.log 2>&1 < /dev/null &
+  --config oc2_rl/configs/local_cont.yaml \
+  > logs/v414_cont.log 2>&1 < /dev/null &
 
 # 3. 真机确定性无头评测
 .venv_a100/bin/python -u -m oc2_rl.real_native.eval_native_real \

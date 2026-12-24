@@ -27,3 +27,7 @@ docs/hands-on-modern-rl/
 
 # 本地协作配置（不入库）
 CLAUDE.md
+
+# 本地训练配置（仅保留示例模板）
+oc2_rl/configs/*
+!oc2_rl/configs/example.yaml

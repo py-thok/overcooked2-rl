@@ -1,18 +1,21 @@
-# v4.14 Full 43-Level Warm Continuation after OC2StateBridge Refactor (15M check window)
-# Resumes from runs/a100_native_v414_all43_cont40m_20261217_072903/final.pt (40M macro-steps, 43/43 ever delivered, T0..T3 unlocked).
-# Resets step counter (resume_keep_step: false) for a clean 15M post-refactor decay schedule with gentle LR/exploration refresh.
-# Keeps base_port/port_max at 8810..10610 (disjoint from orphan /home/coder/.oc2_workers/w_12101..12315 processes).
-exp_name: a100_native_v414_refactored_cont15m
+# Example training configuration for Overcooked! 2 Real-Game RL (v4.14).
+# Copy this file to an ignored local config before editing or launching:
+#   cp oc2_rl/configs/example.yaml oc2_rl/configs/local.yaml
+#   python -m oc2_rl.real_native.train_native_real --config oc2_rl/configs/local.yaml
+# All other files under oc2_rl/configs/ are git-ignored.
+
+exp_name: oc2_v414_example
 device: cuda:0
-infer_device: auto
-seed: 4216
+infer_device: auto          # Uses cuda:1 automatically when a second GPU is available
+seed: 42
 runs_root: runs
-total_steps: 15000000
-resume_ckpt: runs/a100_native_v414_all43_cont40m_20261217_072903/final.pt
-resume_keep_step: false
+total_steps: 22000000
+# Optional warm-start / continuation:
+# resume_ckpt: runs/<prev_run>/final.pt
+# resume_keep_step: false
 save_every_updates: 20
-archive_dir: runs/native_v414_refactored_archive
-archive_every_updates: 20
+archive_dir: runs/archive_example
+archive_every_updates: 40
 
 model:
   d_model: 192
@@ -25,10 +28,10 @@ model:
   sk_equivariant: true
 
 env:
-  game_dir: /home/coder/oc2_linux
+  game_dir: /path/to/oc2_linux   # Directory containing Overcooked2 + BepInEx/plugins/OC2StateBridge.dll
   obs_version: v414
   sk_augment: true
-  num_envs: 72
+  num_envs: 72                   # Scale down (e.g. 16-32) for smaller CPU/RAM hosts
   base_port: 8810
   port_max: 10610
   max_skill_dt: 1.8
@@ -44,6 +47,7 @@ env:
   pin_cores: false
   fake_nprocs: 2
   stagger_episodes: true
+  # Replace or trim scenes as needed; REAL_CAMPAIGN_TIERS auto-filters to this list.
   scenes:
     - s_sushi_1_1
     - s_sushi_1_2
@@ -96,8 +100,8 @@ ppo:
   chunk_len: 16
   batch_chunks: 64
   ppo_epochs: 4
-  lr_actor: 0.00012
-  lr_critic: 0.00025
+  lr_actor: 0.00025
+  lr_critic: 0.0004
   weight_decay: 0.0001
   gamma: 0.995
   gamma_int: 0.99
@@ -105,7 +109,7 @@ ppo:
   gae_lambda: 0.95
   gae_lambda_ext: 0.95
   clip_eps: 0.2
-  ent_coef_start: 0.010
+  ent_coef_start: 0.012
   ent_coef_end: 0.003
   max_grad_norm: 0.5
   target_kl: 0.025
@@ -123,7 +127,7 @@ curiosity:
   feat_dim: 128
   rnd_lr: 0.0003
   min_rms: 0.25
-  int_coef_start: 0.15
+  int_coef_start: 0.25
   int_coef_end: 0.04
   rnd_update_proportion: 0.25
   ep_capacity: 128
@@ -140,6 +144,9 @@ plr:
   frontier_mix: 0.75
   step_normalize: true
   reset_unlocked_on_resume: false
+  # Optional explicit tier override:
+  # custom_tiers:
+  #   - [s_sushi_1_4, s_balloon_2_2]
 
 sil:
   enabled: false

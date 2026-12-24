@@ -144,13 +144,17 @@ $$\text{ent\_coef} = \text{ent\_start} + (\text{ent\_end} - \text{ent\_start}) \
 
 ### 4.3 生产配置总览与在线训练定位
 
-| 配置文件 | 场景集合 | `total_steps` | `ent_coef`（受零出餐守卫） | `int_coef`（按场景 EMA 门控） | 轨迹归档 | 用途 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| [a100_v414_verify4.yaml](../oc2_rl/configs/a100_v414_verify4.yaml) | `1_4, 2_2, 6_4, MP2`（4 关） | `2,000,000` | `0.012 → 0.003` | `0.25 → 0.04` | 每 25 upd | 4 类核心诊断轴（订单/跨岛双厨具/蛋糕/操盘平台）快速验证 |
-| [a100_native_v414_all43.yaml](../oc2_rl/configs/a100_native_v414_all43.yaml) | 全部 43 战役关（4 层） | `22,000,000` | `0.012 → 0.003` | `0.25 → 0.04` | 每 20 upd | 全战役通用智能体正式训练（v4.14 主线） |
-| [a100_native_v414_all43_cont40m.yaml](../oc2_rl/configs/a100_native_v414_all43_cont40m.yaml) | 全部 43 战役关（4 层） | `40,000,000` | `0.012 → 0.003` | `0.25 → 0.04` | 每 20 upd | 从 22M 检查点温热续训至 40M |
+实际训练配置已加入 `.gitignore`（仅保留通用模板 [example.yaml](../oc2_rl/configs/example.yaml) 入库），历史/在跑实验配置摘要如下：
 
-当前生产管线为**纯在线异步闭环**：`cuda:0` 专职 Learner 训练，`cuda:1` 专职低延迟合并推理服务（零显存与算力争抢）；离线精调仅作为未来全部目标关稳定出餐后的可选扩展。生产配置为 `a100_native_v414_all43.yaml` 与 `a100_native_v414_all43_cont40m.yaml`：`obs_version = v414`、`sk_equivariant = true`、`sk_augment = true`、72 路（18 分片 × 4）、`T = 96`、`max_policy_lag = 6`、`factored: true` 四通道好奇心、`ev_debiased_adv: true`、`episodic_int: true`；可选 `sil.enabled` 当前配置为 `false`。
+| 配置名称（本地忽略） | 场景集合 | `total_steps` | `ent_coef`（受零出餐守卫） | `int_coef`（按场景 EMA 门控） | 轨迹归档 | 用途 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `a100_v414_verify4.yaml` | `1_4, 2_2, 6_4, MP2`（4 关） | `2,000,000` | `0.012 → 0.003` | `0.25 → 0.04` | 每 25 upd | 4 类核心诊断轴（订单/跨岛双厨具/蛋糕/操盘平台）快速验证 |
+| `a100_native_v414_all43.yaml` | 全部 43 战役关（4 层） | `22,000,000` | `0.012 → 0.003` | `0.25 → 0.04` | 每 20 upd | 全战役通用智能体正式训练（v4.14 主线） |
+| `a100_native_v414_all43_cont40m.yaml` | 全部 43 战役关（4 层） | `40,000,000` | `0.012 → 0.003` | `0.25 → 0.04` | 每 20 upd | 从 22M 检查点温热续训至 40M |
+| `a100_native_v414_refactored_cont15m.yaml` | 全部 43 战役关（4 层） | `15,000,000` | `0.010 → 0.003` | `0.15 → 0.04` | 每 20 upd | 重构后从 40M 权重温热续训 15M（已完训） |
+| `a100_native_v414_new1_40s_60m.yaml` | 40 关（排除 `MP2/MP5/mine_4_3`） | `60,000,000` | `0.012 → 0.002` | `0.25 → 0.03` | 每 40 upd | `NEW1` DLL 从 0 冲分训练（实测数据见 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)） |
+
+当前生产管线为**纯在线异步闭环**：`cuda:0` 专职 Learner 训练，`cuda:1` 专职低延迟合并推理服务（零显存与算力争抢）；离线精调仅作为未来全部目标关稳定出餐后的可选扩展。常规主线超参（模板见 `example.yaml`）：`obs_version = v414`、`sk_equivariant = true`、`sk_augment = true`、72 路（18 分片 × 4）、`T = 96`、`max_policy_lag = 6`、`factored: true` 四通道好奇心、`ev_debiased_adv: true`、`episodic_int: true`、`sil.enabled: false`。
 
 ---
 

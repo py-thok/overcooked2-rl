@@ -72,11 +72,12 @@ python -m pytest oc2_rl/tests -q
 
 ### 训练
 
-配置文件在 [`oc2_rl/configs/`](oc2_rl/configs/) 目录中：
+复制示例配置 [`oc2_rl/configs/example.yaml`](oc2_rl/configs/example.yaml) 为本地文件（`oc2_rl/configs/` 下除示例外的实际配置均已被 Git 忽略），按需修改 `env.game_dir` 与 `env.scenes`：
 
 ```bash
+cp oc2_rl/configs/example.yaml oc2_rl/configs/local.yaml
 python -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/<config>.yaml
+  --config oc2_rl/configs/local.yaml
 ```
 
 安全停训并保存权重：
