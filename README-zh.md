@@ -50,17 +50,17 @@ flowchart LR
 
 ### 环境依赖
 
-- 正版 **《Overcooked! 2》**（本仓库不包含游戏本体和资源文件）
-- 游戏目录中已安装 **BepInEx 5.4.23 x64**（全平台加载 Mod 都需要）
-- **Python 3.11+** 及 PyTorch（`pip install -r requirements.txt`；只跑策略用 CPU 即可，训练需要 CUDA GPU）
-- **.NET SDK**（仅在自行编译 Mod 时需要）
-- **Doorstop 4.3.0** 与 Linux 版游戏目录（仅 Linux 无头训练需要）
+- 正版 **《Overcooked! 2》**（自备，仓库不含游戏本体）
+- 游戏目录装好 **BepInEx 5.4.23 x64**
+- **Python 3.11+**，`pip install -r requirements.txt`（跑模型用 CPU 也行，训练要 CUDA GPU）
+- **.NET SDK**（自己编译 Mod 才需要）
+- Linux 无头训练另需 Doorstop 4.3.0 和 Linux 版游戏目录
 
 ### 体验预训练策略（Windows）
 
-1. 在《Overcooked! 2》游戏目录（`Overcooked2.exe` 同级）安装 [BepInEx 5.4.23 x64](https://github.com/BepInEx/BepInEx/releases)（将 `BepInEx_win_x64_5.4.23.*.zip` 解压到游戏目录）。
-2. 从 [Releases](https://github.com/py-thok/overcooked2-rl/releases/latest) 下载：[`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/OC2StateBridge.dll) 放进 `BepInEx/plugins/`，[`latest.pt`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/latest.pt) 存到任意目录。
-3. 在有窗模式下运行策略（会建立 2P 本地合作会话，由策略同时控制两名厨师）：
+1. 从 [BepInEx Releases](https://github.com/BepInEx/BepInEx/releases) 下载 5.4.23 x64，解压到游戏目录（`Overcooked2.exe` 旁边）。
+2. 从 [Releases](https://github.com/py-thok/overcooked2-rl/releases/latest) 下载 [`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/OC2StateBridge.dll) 和 [`latest.pt`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/latest.pt)：DLL 放进 `BepInEx/plugins/`，权重放哪都行。
+3. 运行：
 
 ```powershell
 python -m oc2_rl.real_native.eval_native_real `
@@ -70,22 +70,20 @@ python -m oc2_rl.real_native.eval_native_real `
   --windowed --skill-timescale 1.0 --max-steps 2500
 ```
 
-该权重在 40 个战役关卡上训练（[`oc2_rl/configs/example.yaml`](oc2_rl/configs/example.yaml) 中除 `MovingPlatform2`、`MovingPlatform5`、`s_mine_4_3` 外的全部关卡）；可尝试 `s_sushi_1_1`、`s_city_h5`、`s_wizard_3_2`，或传入多个 `--scenes`。
+会开一局 2P 本地合作，两个厨师都由模型操作。`--scenes` 可以换成 `s_sushi_1_1`、`s_city_h5`、`s_wizard_3_2` 等；权重在 [`example.yaml`](oc2_rl/configs/example.yaml) 的 40 个关卡上训练（除了 `MovingPlatform2`、`MovingPlatform5`、`s_mine_4_3`）。
 
 ### 编译 Mod
 
-使用 Release 中的 `OC2StateBridge.dll` 时可跳过本节。自行编译：
+用 Release 里的 DLL 就不用编：
 
 ```powershell
 dotnet build mod\OC2StateBridge\OC2StateBridge.csproj -c Release `
   -p:OC2Dir="C:\Path\To\Overcooked! 2"
 ```
 
-生成的 DLL 位于 `mod\OC2StateBridge\bin\Release\net35\OC2StateBridge.dll`；若游戏目录已安装 BepInEx，构建时也会自动复制到 `BepInEx\plugins\`。
+产物在 `mod\OC2StateBridge\bin\Release\net35\OC2StateBridge.dll`；装了 BepInEx 会自动复制到 `BepInEx\plugins\`。
 
 ### 运行测试
-
-可选的离线单元测试（不需要游戏）：
 
 ```bash
 python -m pytest oc2_rl/tests -q
@@ -93,21 +91,14 @@ python -m pytest oc2_rl/tests -q
 
 ### 训练
 
-训练需要 NVIDIA GPU 与 CUDA 版 PyTorch，并按并行实例数准备足够的内存和 CPU。复制示例配置 [`oc2_rl/configs/example.yaml`](oc2_rl/configs/example.yaml) 为本地文件（`oc2_rl/configs/` 下除示例外的实际配置均已被 Git 忽略），修改 `env.game_dir` 与 `env.scenes`（Windows 填 `C:\...\Overcooked! 2`，Linux 填 `~/oc2_linux`）。小机器请同时调小 `env.num_envs` 与 `env.num_proc_shards`（如 16 与 4）；默认配置面向 128 核主机、72 路并行实例：
+需要 NVIDIA GPU 和 CUDA 版 PyTorch。复制 `oc2_rl/configs/example.yaml` 为 `oc2_rl/configs/local.yaml`，改 `env.game_dir` 和 `env.scenes`（Windows 填游戏目录，Linux 填 `~/oc2_linux`）。机器小就把 `env.num_envs` 和 `env.num_proc_shards` 一起调小（默认 72 路 / 18 分片，按 128 核机器配的）：
 
 ```bash
 cp oc2_rl/configs/example.yaml oc2_rl/configs/local.yaml
-python -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/local.yaml
+python -m oc2_rl.real_native.train_native_real --config oc2_rl/configs/local.yaml
 ```
 
-每次运行的输出位于 `runs/<exp_name>_<timestamp>/`（含 `latest.pt`、评估提升时的 `best.pt` 以及 `final.pt`）。安全停训并保存最终权重：
-
-```bash
-touch runs/<run>/STOP
-```
-
-Windows PowerShell 可使用：`New-Item runs\<run>\STOP -ItemType File`。
+输出在 `runs/<exp_name>_<timestamp>/`。停训：`touch runs/<run>/STOP`（PowerShell 用 `New-Item runs\<run>\STOP -ItemType File`），会存 `final.pt`。
 
 ### 评测
 
@@ -115,7 +106,7 @@ Windows PowerShell 可使用：`New-Item runs\<run>\STOP -ItemType File`。
 python -m oc2_rl.real_native.eval_native_real --ckpt runs\<run>\final.pt --game-dir "C:\Program Files (x86)\Steam\steamapps\common\Overcooked! 2" --scenes s_sushi_1_4 --windowed --skill-timescale 1.0 --max-steps 2500
 ```
 
-自己的训练结果请使用 `final.pt` 或 `latest.pt`（`best.pt` 需要足够多次评估且分数提升才会生成）。去掉 `--windowed` 为无头评测；Linux 上 `--game-dir` 默认为 `~/oc2_linux`。
+自己训的用 `final.pt` 或 `latest.pt`（`best.pt` 评估分数提升后才有）。去掉 `--windowed` 是无头模式；Linux 下 `--game-dir` 默认 `~/oc2_linux`。
 
 ## 说明
 
