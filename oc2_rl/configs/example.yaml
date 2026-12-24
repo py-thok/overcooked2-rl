@@ -147,6 +147,3 @@ plr:
   # Optional explicit tier override:
   # custom_tiers:
   #   - [s_sushi_1_4, s_balloon_2_2]
-
-sil:
-  enabled: false
