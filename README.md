@@ -59,7 +59,7 @@ flowchart LR
 ### Run the Pretrained Policy (Windows)
 
 1. Install [BepInEx 5.4.23 x64](https://github.com/BepInEx/BepInEx/releases) into your Overcooked! 2 folder (extract `BepInEx_win_x64_5.4.23.*.zip` next to `Overcooked2.exe`).
-2. Download from [Releases](https://github.com/py-thok/overcooked2-ai/releases/latest): put [`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-ai/releases/latest/download/OC2StateBridge.dll) into `BepInEx/plugins/`, and save [`oc2_v414_60m_policy.pt`](https://github.com/py-thok/overcooked2-ai/releases/latest/download/oc2_v414_60m_policy.pt) anywhere on disk.
+2. Download from [Releases](https://github.com/py-thok/overcooked2-rl/releases/latest): put [`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/OC2StateBridge.dll) into `BepInEx/plugins/`, and save [`oc2_v414_60m_policy.pt`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/oc2_v414_60m_policy.pt) anywhere on disk.
 3. Run the policy in a visible game window (it starts a 2P local co-op session and drives both chefs):
 
 ```powershell

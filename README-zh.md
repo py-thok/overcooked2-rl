@@ -59,7 +59,7 @@ flowchart LR
 ### 体验预训练策略（Windows）
 
 1. 在《Overcooked! 2》游戏目录（`Overcooked2.exe` 同级）安装 [BepInEx 5.4.23 x64](https://github.com/BepInEx/BepInEx/releases)（将 `BepInEx_win_x64_5.4.23.*.zip` 解压到游戏目录）。
-2. 从 [Releases](https://github.com/py-thok/overcooked2-ai/releases/latest) 下载：[`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-ai/releases/latest/download/OC2StateBridge.dll) 放进 `BepInEx/plugins/`，[`oc2_v414_60m_policy.pt`](https://github.com/py-thok/overcooked2-ai/releases/latest/download/oc2_v414_60m_policy.pt) 存到任意目录。
+2. 从 [Releases](https://github.com/py-thok/overcooked2-rl/releases/latest) 下载：[`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/OC2StateBridge.dll) 放进 `BepInEx/plugins/`，[`oc2_v414_60m_policy.pt`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/oc2_v414_60m_policy.pt) 存到任意目录。
 3. 在有窗模式下运行策略（会建立 2P 本地合作会话，由策略同时控制两名厨师）：
 
 ```powershell
