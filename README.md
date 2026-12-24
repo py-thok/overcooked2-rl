@@ -51,20 +51,41 @@ flowchart LR
 ### Requirements
 
 - A copy of **Overcooked! 2** (not included in this repository)
-- **.NET SDK** (for building the C# mod)
-- **Python 3.11+** and PyTorch (`pip install -r requirements.txt`)
-- **BepInEx 5.4.23** and **Doorstop 4.3.0** (for headless Linux runs)
+- **BepInEx 5.4.23 x64** installed in the game folder (required on all platforms to load the mod)
+- **Python 3.11+** and PyTorch (`pip install -r requirements.txt`; CPU is enough to run a policy, CUDA GPU required for training)
+- **.NET SDK** (only if you build the mod from source)
+- **Doorstop 4.3.0** and a Linux game directory (only for headless Linux training)
+
+### Run the Pretrained Policy (Windows)
+
+1. Install [BepInEx 5.4.23 x64](https://github.com/BepInEx/BepInEx/releases) into your Overcooked! 2 folder (extract `BepInEx_win_x64_5.4.23.*.zip` next to `Overcooked2.exe`).
+2. Download from [Releases](https://github.com/py-thok/overcooked2-ai/releases/latest): put [`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-ai/releases/latest/download/OC2StateBridge.dll) into `BepInEx/plugins/`, and save [`oc2_v414_60m_policy.pt`](https://github.com/py-thok/overcooked2-ai/releases/latest/download/oc2_v414_60m_policy.pt) anywhere on disk.
+3. Run the policy in a visible game window (it starts a 2P local co-op session and drives both chefs):
+
+```powershell
+python -m oc2_rl.real_native.eval_native_real `
+  --ckpt path\to\oc2_v414_60m_policy.pt `
+  --game-dir "C:\Program Files (x86)\Steam\steamapps\common\Overcooked! 2" `
+  --scenes s_sushi_1_4 `
+  --windowed --skill-timescale 1.0 --max-steps 2500
+```
+
+The policy was trained on 40 campaign scenes (all scenes in [`oc2_rl/configs/example.yaml`](oc2_rl/configs/example.yaml) except `MovingPlatform2`, `MovingPlatform5`, and `s_mine_4_3`); try `s_sushi_1_1`, `s_city_h5`, `s_wizard_3_2`, or pass multiple `--scenes`.
 
 ### Build the Mod
+
+Skip this when using the release `OC2StateBridge.dll`. To build it yourself:
 
 ```powershell
 dotnet build mod\OC2StateBridge\OC2StateBridge.csproj -c Release `
   -p:OC2Dir="C:\Path\To\Overcooked! 2"
 ```
 
-Copy the built `OC2StateBridge.dll` into the game's `BepInEx/plugins/` folder.
+The DLL is written to `mod\OC2StateBridge\bin\Release\net35\OC2StateBridge.dll` and copied to `BepInEx\plugins\` automatically when BepInEx is installed in the game folder.
 
 ### Run Tests
+
+Optional offline unit tests (the game is not required):
 
 ```bash
 python -m pytest oc2_rl/tests -q
@@ -72,7 +93,7 @@ python -m pytest oc2_rl/tests -q
 
 ### Train
 
-Copy the example config [`oc2_rl/configs/example.yaml`](oc2_rl/configs/example.yaml) to a local file (other files in `oc2_rl/configs/` are git-ignored) and edit `env.game_dir` / `env.scenes`:
+Training requires an NVIDIA GPU with CUDA PyTorch plus enough RAM/CPU for the parallel game instances. Copy the example config [`oc2_rl/configs/example.yaml`](oc2_rl/configs/example.yaml) to a local file (other files in `oc2_rl/configs/` are git-ignored) and edit `env.game_dir` / `env.scenes` (`C:\...\Overcooked! 2` on Windows, `~/oc2_linux` on Linux). On smaller machines lower `env.num_envs` and `env.num_proc_shards` together (e.g. 16 and 4); the default config targets a 128-core host with 72 parallel instances:
 
 ```bash
 cp oc2_rl/configs/example.yaml oc2_rl/configs/local.yaml
@@ -80,20 +101,21 @@ python -m oc2_rl.real_native.train_native_real \
   --config oc2_rl/configs/local.yaml
 ```
 
-Stop a run cleanly and save a final checkpoint:
+Runs are written to `runs/<exp_name>_<timestamp>/` (`latest.pt`, `best.pt` when evaluation improves, and `final.pt`). Stop a run cleanly and save a final checkpoint:
 
 ```bash
 touch runs/<run>/STOP
 ```
 
+On Windows PowerShell: `New-Item runs\<run>\STOP -ItemType File`.
+
 ### Evaluate
 
-```bash
-python -m oc2_rl.real_native.eval_native_real \
-  --ckpt runs/<run>/best.pt \
-  --scenes s_sushi_1_4 MovingPlatform2 \
-  --max-steps 2500
+```powershell
+python -m oc2_rl.real_native.eval_native_real --ckpt runs\<run>\final.pt --game-dir "C:\Program Files (x86)\Steam\steamapps\common\Overcooked! 2" --scenes s_sushi_1_4 --windowed --skill-timescale 1.0 --max-steps 2500
 ```
+
+Use `final.pt` or `latest.pt` for your own runs; `best.pt` is written only after enough evaluation updates. Omit `--windowed` to run headless; on Linux `--game-dir` defaults to `~/oc2_linux`.
 
 ## Note
 
