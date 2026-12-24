@@ -50,16 +50,16 @@ flowchart LR
 
 ### Requirements
 
-- **Overcooked! 2** (bring your own copy)
-- **BepInEx 5.4.23 x64** installed in the game folder
-- **Python 3.11+** and `pip install -r requirements.txt` (CPU is fine for inference, CUDA GPU for training)
-- **.NET SDK** (only if you build the mod yourself)
+- **Overcooked! 2**
+- **BepInEx 5.4.23 x64**
+- **Python 3.11+**, `pip install -r requirements.txt`
+- **.NET SDK**
 - Linux headless training also needs Doorstop 4.3.0 and a Linux game folder
 
 ### Run the Pretrained Policy (Windows)
 
-1. Download [BepInEx 5.4.23 x64](https://github.com/BepInEx/BepInEx/releases) and extract it into the game folder, next to `Overcooked2.exe`.
-2. Download [`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/OC2StateBridge.dll) and [`latest.pt`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/latest.pt) from [Releases](https://github.com/py-thok/overcooked2-rl/releases/latest). Put the DLL in `BepInEx/plugins/`; the checkpoint can go anywhere.
+1. Download BepInEx 5.4.23 x64 from [BepInEx Releases](https://github.com/BepInEx/BepInEx/releases) and extract it into the game folder.
+2. Download [`OC2StateBridge.dll`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/OC2StateBridge.dll) and [`latest.pt`](https://github.com/py-thok/overcooked2-rl/releases/latest/download/latest.pt) from [Releases](https://github.com/py-thok/overcooked2-rl/releases/latest): put the DLL in `BepInEx/plugins/`.
 3. Run:
 
 ```powershell
@@ -70,18 +70,14 @@ python -m oc2_rl.real_native.eval_native_real `
   --windowed --skill-timescale 1.0 --max-steps 2500
 ```
 
-This starts a 2P local co-op session with the model controlling both chefs. Try other `--scenes` like `s_sushi_1_1`, `s_city_h5`, `s_wizard_3_2`; the checkpoint was trained on the 40 scenes in [`example.yaml`](oc2_rl/configs/example.yaml) (everything except `MovingPlatform2`, `MovingPlatform5`, `s_mine_4_3`).
+Both chefs are controlled by the model. `--scenes` can be `s_sushi_1_1`, `s_city_h5`, `s_wizard_3_2`, etc.; the checkpoint was trained on the 40 scenes in [`example.yaml`](oc2_rl/configs/example.yaml).
 
 ### Build the Mod
-
-Skip this if you use the DLL from Releases:
 
 ```powershell
 dotnet build mod\OC2StateBridge\OC2StateBridge.csproj -c Release `
   -p:OC2Dir="C:\Path\To\Overcooked! 2"
 ```
-
-Output is `mod\OC2StateBridge\bin\Release\net35\OC2StateBridge.dll`; it is also copied to `BepInEx\plugins\` when BepInEx is installed.
 
 ### Run Tests
 
@@ -91,22 +87,18 @@ python -m pytest oc2_rl/tests -q
 
 ### Train
 
-Needs an NVIDIA GPU with CUDA PyTorch. Copy `oc2_rl/configs/example.yaml` to `oc2_rl/configs/local.yaml` and edit `env.game_dir` / `env.scenes` (your game folder on Windows, `~/oc2_linux` on Linux). Lower `env.num_envs` and `env.num_proc_shards` together on smaller machines (defaults are 72 / 18, sized for a 128-core host):
+Needs an NVIDIA GPU with CUDA PyTorch.
 
 ```bash
 cp oc2_rl/configs/example.yaml oc2_rl/configs/local.yaml
 python -m oc2_rl.real_native.train_native_real --config oc2_rl/configs/local.yaml
 ```
 
-Output goes to `runs/<exp_name>_<timestamp>/`. To stop and save `final.pt`: `touch runs/<run>/STOP` (PowerShell: `New-Item runs\<run>\STOP -ItemType File`).
-
 ### Evaluate
 
 ```powershell
 python -m oc2_rl.real_native.eval_native_real --ckpt runs\<run>\final.pt --game-dir "C:\Program Files (x86)\Steam\steamapps\common\Overcooked! 2" --scenes s_sushi_1_4 --windowed --skill-timescale 1.0 --max-steps 2500
 ```
-
-Use `final.pt` or `latest.pt` for your own runs (`best.pt` appears once the eval score improves). Drop `--windowed` for headless; on Linux `--game-dir` defaults to `~/oc2_linux`.
 
 ## Note
 
